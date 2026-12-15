@@ -11182,23 +11182,52 @@ impl TeamsApp {
             )
         };
 
-        let typing_banner = if self.shows_chat_conversation() {
+        // Reserve the indicator row even while nobody is typing, so the
+        // history viewport (height: Fill) does not resize and shift the
+        // conversation whenever the banner appears or disappears.
+        const TYPING_SLOT_HEIGHT: f32 = 22.0;
+        let shows_typing = self.shows_chat_conversation();
+        let typing_banner = if shows_typing {
             self.selected_chat.as_deref().and_then(|chat_id| self.typing_banner(chat_id))
         } else {
             None
         };
-        let has_typing_banner = typing_banner.is_some();
-        let typing_slot: Element<'_, AppMessage> =
-            typing_banner.unwrap_or_else(|| row![].into());
+        let typing_slot: Element<'_, AppMessage> = if shows_typing {
+            let content: Element<'_, AppMessage> = typing_banner
+                .unwrap_or_else(|| row![].height(TYPING_SLOT_HEIGHT).into());
+            container(container(content).height(TYPING_SLOT_HEIGHT))
+                .padding(iced::Padding { left: 18.0, bottom: 0.0, ..Default::default() })
+                .width(Fill)
+                .max_width(appearance::metrics::COMPOSER_WIDTH)
+                .into()
+        } else {
+            row![].into()
+        };
         let composer: Element<'_, AppMessage> = column![
             container(typing_slot)
                 .padding(if has_typing_banner {
                     iced::Padding { left: 18.0, bottom: 0.0, ..Default::default() }
                 } else {
                     iced::Padding::default()
+=======
+        let typing_slot: Element<'_, AppMessage> = if shows_typing {
+            let content: Element<'_, AppMessage> = typing_banner
+                .unwrap_or_else(|| row![].height(TYPING_SLOT_HEIGHT).into());
+            container(container(content).height(TYPING_SLOT_HEIGHT))
+                .padding(iced::Padding {
+                    left: 30.0,
+                    bottom: TYPING_SLOT_GAP,
+                    ..Default::default()
+>>>>>>> 4b6be51 (fix(chat): reserve space for the typing indicator)
                 })
                 .width(Fill)
-                .max_width(appearance::metrics::COMPOSER_WIDTH),
+                .max_width(appearance::metrics::COMPOSER_WIDTH)
+                .into()
+        } else {
+            row![].into()
+        };
+        let composer: Element<'_, AppMessage> = column![
+            typing_slot,
             composer,
         ]
         .spacing(0)
