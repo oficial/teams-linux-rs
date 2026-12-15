@@ -1806,6 +1806,8 @@ pub struct ChatInfo {
     pub hidden: Option<bool>,
     /// Resolver-visible unread marker; None when the conversation response omits it.
     pub unread: Option<bool>,
+    /// Per-user read marker (`properties.consumptionhorizon`) when returned.
+    pub read_horizon: Option<String>,
     pub last_message_time: Option<String>,
     pub last_message_sender: Option<String>,
     pub last_message_sender_mri: Option<String>,
@@ -2649,6 +2651,7 @@ pub fn parse_created_chat(value: &serde_json::Value) -> Result<ChatInfo> {
         muted: None,
         hidden: None,
         unread: None,
+        read_horizon: None,
         last_message_sender_mri: None,
         last_message_time: None,
         last_message_sender: None,
@@ -2803,6 +2806,7 @@ pub async fn create_one_to_one_chat_data(client: &TeamsClient, user: &str) -> Re
         muted: None,
         hidden: None,
         unread: None,
+        read_horizon: None,
         last_message_sender_mri: None,
         last_message_time: None,
         last_message_sender: None,
@@ -2936,6 +2940,7 @@ pub async fn create_group_chat_data(
         muted: None,
         hidden: None,
         unread: None,
+        read_horizon: None,
         last_message_sender_mri: None,
         last_message_time: None,
         last_message_sender: None,
@@ -3243,6 +3248,7 @@ fn conversation_info(conv: &Conversation, now_unix_secs: i64) -> Option<ChatInfo
         muted: conv.properties.as_ref().and_then(alerts_muted),
         hidden: conv.properties.as_ref().and_then(conversation_hidden),
         unread: conv.show_red_dot.as_ref().and_then(Value::as_bool),
+        read_horizon: conv.properties.as_ref().and_then(conversation_read_horizon),
         last_message_time: last_message
             .and_then(|msg| {
                 msg.original_arrival_time
@@ -4100,6 +4106,18 @@ pub fn alerts_body(muted: bool) -> serde_json::Value {
 
 /// Muted state from a conversation's `properties` object: `Some(true)`
 /// for `alerts: "false"`, `Some(false)` for `"true"`, None when absent.
+/// Raw `properties.consumptionhorizon` read marker when the conversation
+/// list exposes one. Empty or malformed values stay None.
+pub fn conversation_read_horizon(properties: &serde_json::Value) -> Option<String> {
+    let value = properties.get("consumptionhorizon")?;
+    let text = match value {
+        serde_json::Value::String(text) => text.trim().to_owned(),
+        serde_json::Value::Number(number) => number.to_string(),
+        _ => return None,
+    };
+    (!text.is_empty()).then_some(text)
+}
+
 pub fn alerts_muted(properties: &serde_json::Value) -> Option<bool> {
     match properties
         .get("alerts")?
@@ -4723,6 +4741,26 @@ mod tests {
         )
         .unwrap();
         assert_eq!(unexpected.show_red_dot.as_ref().and_then(Value::as_bool), None);
+    }
+
+    #[test]
+    fn conversation_read_horizon_comes_from_top_level_properties() {
+        let conversation: Conversation = serde_json::from_value(serde_json::json!({
+            "id": "chat-1",
+            "properties": {"consumptionhorizon": "1700000000000;1700000005000;client-1"}
+        })).unwrap();
+        assert_eq!(
+            conversation_info(&conversation).unwrap().read_horizon.as_deref(),
+            Some("1700000000000;1700000005000;client-1")
+        );
+        let missing: Conversation =
+            serde_json::from_value(serde_json::json!({"id": "chat-2"})).unwrap();
+        assert_eq!(conversation_info(&missing).unwrap().read_horizon, None);
+        let nested_only: Conversation = serde_json::from_value(serde_json::json!({
+            "id": "chat-3",
+            "threadProperties": {"consumptionhorizon": "1700000000000;1700000000000;id"}
+        })).unwrap();
+        assert_eq!(conversation_info(&nested_only).unwrap().read_horizon, None);
     }
 
     #[test]

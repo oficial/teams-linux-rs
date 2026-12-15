@@ -117,6 +117,9 @@ pub struct Preferences {
     #[serde(default)]
     pub keep_online: bool,
     pub close_to_tray: bool,
+    /// Last conversation the user selected, restored on the next launch.
+    #[serde(default)]
+    pub last_selected_chat: Option<String>,
 }
 
 impl Default for Preferences {
@@ -143,6 +146,7 @@ impl Default for Preferences {
             background_blur: crate::background_blur::BackgroundBlur::Off,
             keep_online: false,
             close_to_tray: false,
+            last_selected_chat: None,
         }
     }
 }
@@ -189,6 +193,11 @@ impl Preferences {
         self.chat_sidebar_width = self.chat_sidebar_width.clamp(240, 560);
         self.message_size = self.message_size.clamp(14, 32);
         self.interface_zoom = self.interface_zoom.clamp(80, 200);
+        self.last_selected_chat = self.last_selected_chat.take().filter(|chat| {
+            !chat.trim().is_empty()
+                && chat.len() <= 512
+                && !chat.chars().any(char::is_control)
+        });
     }
 
     /// Visual reference preset. Keep user zoom, theme and device choices.
@@ -237,6 +246,11 @@ mod tests {
         assert_eq!(SkinTone::Dark.apply("👍"), "👍🏿");
         let unknown: Preferences = serde_json::from_str(r#"{"skin_tone":"future"}"#).unwrap();
         assert_eq!(unknown.skin_tone, SkinTone::Default);
+        let mut stored: Preferences = serde_json::from_str(r#"{"last_selected_chat":"19:chat@thread.v2"}"#).unwrap();
+        assert_eq!(stored.last_selected_chat.as_deref(), Some("19:chat@thread.v2"));
+        stored.last_selected_chat = Some("bad\nchat".into());
+        stored.normalize();
+        assert_eq!(stored.last_selected_chat, None);
         let mut recent: Preferences = serde_json::from_str(r#"{"recent_emojis":["😀","invalid","😀","🇧🇷"]}"#).unwrap();
         recent.normalize();
         assert_eq!(recent.recent_emojis, ["😀", "🇧🇷"]);

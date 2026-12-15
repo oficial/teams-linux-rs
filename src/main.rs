@@ -2805,6 +2805,9 @@ struct TeamsApp {
     sync_tick: u64,
     sync_failures: u32,
     unread_state_revision: u64,
+    /// Auto-selected conversation whose automatic read receipt waits until the
+    /// user interacts with it, so offline messages stay visible as unread.
+    startup_read_hold: Option<String>,
     trouter_events: Option<tokio::sync::mpsc::Receiver<ost::event_hub::TrouterEvent>>,
     trouter_cancel: Option<tokio::sync::watch::Sender<bool>>,
     trouter_epoch: Option<u64>,
@@ -3347,6 +3350,9 @@ fn read_candidate_id(messages: &[GraphMessage], at_bottom: bool, loading: bool) 
 }
 
 fn mark_chat_read_task(state: &mut TeamsApp, chat_id: &str) -> Task<AppMessage> {
+    if state.startup_read_hold.as_deref() == Some(chat_id) {
+        return Task::none();
+    }
     if state.new_conversation_open || !state.shows_chat_conversation()
         || !state.window_focused
         || state.settings_open
@@ -6735,6 +6741,7 @@ impl TeamsApp {
             sync_tick: 0,
             sync_failures: 0,
             unread_state_revision: 0,
+            startup_read_hold: None,
             trouter_events: None,
             trouter_cancel: None,
             trouter_epoch: None,
@@ -11197,29 +11204,6 @@ impl TeamsApp {
                 .unwrap_or_else(|| row![].height(TYPING_SLOT_HEIGHT).into());
             container(container(content).height(TYPING_SLOT_HEIGHT))
                 .padding(iced::Padding { left: 18.0, bottom: 0.0, ..Default::default() })
-                .width(Fill)
-                .max_width(appearance::metrics::COMPOSER_WIDTH)
-                .into()
-        } else {
-            row![].into()
-        };
-        let composer: Element<'_, AppMessage> = column![
-            container(typing_slot)
-                .padding(if has_typing_banner {
-                    iced::Padding { left: 18.0, bottom: 0.0, ..Default::default() }
-                } else {
-                    iced::Padding::default()
-=======
-        let typing_slot: Element<'_, AppMessage> = if shows_typing {
-            let content: Element<'_, AppMessage> = typing_banner
-                .unwrap_or_else(|| row![].height(TYPING_SLOT_HEIGHT).into());
-            container(container(content).height(TYPING_SLOT_HEIGHT))
-                .padding(iced::Padding {
-                    left: 30.0,
-                    bottom: TYPING_SLOT_GAP,
-                    ..Default::default()
->>>>>>> 4b6be51 (fix(chat): reserve space for the typing indicator)
-                })
                 .width(Fill)
                 .max_width(appearance::metrics::COMPOSER_WIDTH)
                 .into()
@@ -16154,6 +16138,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
         }
         AppMessage::MessageEditTextChanged(body) => {
             if state.editing_message_id.is_some() && state.pending_message_mutation.is_none() {
+                let (body, _) = emoji::expand_text_emoticons(&body, usize::MAX);
                 state.editing_message_formatting.adjust_after_edit(&state.editing_message_text,&body);
             state.editing_message_text = body;
             state.editing_message_content=text_editor::Content::with_text(&state.editing_message_text);
@@ -16164,7 +16149,13 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             if state.editing_message_id.is_none()||state.pending_message_mutation.is_some() {return Task::none();}
             let previous=state.editing_message_text.clone();
             state.editing_message_content.perform(action);
-            let current=state.editing_message_content.text();
+            let raw=state.editing_message_content.text();
+            let caret=message_body::editor_cursor_range(&raw,state.editing_message_content.cursor()).1;
+            let (current, expanded_caret)=emoji::expand_text_emoticons(&raw,caret);
+            if current!=raw {
+                state.editing_message_content=text_editor::Content::with_text(&current);
+                state.editing_message_content.move_to(message_body::editor_cursor_at(&current,expanded_caret));
+            }
             state.editing_message_formatting.adjust_after_edit(&previous,&current);
             state.editing_message_text=current;
             Task::none()
@@ -19410,6 +19401,9 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                 && history_should_load_older(was_following_tail, previous_offset_y, &viewport);
             let at_bottom = viewport.at_bottom;
             let chat_id = viewport.chat_id.clone();
+            if reached_bottom && state.startup_read_hold.as_deref() == Some(chat_id.as_str()) {
+                state.startup_read_hold = None;
+            }
             state.history_viewport = Some(viewport);
             let mut tasks = Vec::new();
             if let Some(target) = target {
@@ -22549,6 +22543,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             let Some(join) = state.prejoin.as_mut().filter(|join| join.call_panel == Some(meeting::CallPanel::Chat)
                 && join.chat.target.as_ref() == Some(&target)) else { return Task::none(); };
             join.chat.draft_revision = join.chat.draft_revision.wrapping_add(1);
+            let (value, _) = emoji::expand_text_emoticons(&value, usize::MAX);
             join.chat.draft = value.chars().take(4000).collect();
             let draft = join.chat.draft.clone();
             remember_meeting_chat_draft(state, &target, &draft);
@@ -23080,6 +23075,10 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                 }
             }
             state.draft_discard_for = None;
+            let released_read_hold = state
+                .startup_read_hold
+                .take()
+                .is_some_and(|held| held == chat_id);
             let group=state.chats.iter().any(|c|c.id==chat_id&&c.is_group);
             state.mention_composer.context(Some(chat_id.clone()),group);
             state.message_toasts.retain(|toast| toast.chat_id != chat_id);
@@ -23197,7 +23196,12 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             }
             if state.selected_chat.as_deref() == Some(chat_id.as_str()) {
                 if state.chat_messages_loaded_for.as_deref() == Some(chat_id.as_str()) {
-                    return match advance_global_message_jump(state) {
+                    let read = if released_read_hold {
+                        mark_chat_read_task(state, &chat_id)
+                    } else {
+                        Task::none()
+                    };
+                    let main = match advance_global_message_jump(state) {
                         GlobalMessageJumpProgress::Found(task)
                         | GlobalMessageJumpProgress::Loading(task) => task,
                         GlobalMessageJumpProgress::NotPending
@@ -23215,11 +23219,13 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                                 && let Some(session) = state.session.clone()
                             {
                                 let refresh = trigger_selected_chat_refresh(state, session, chat_id);
-                                return Task::batch([scroll, refresh]);
+                                Task::batch([scroll, refresh])
+                            } else {
+                                scroll
                             }
-                            scroll
                         }
                     };
+                    return Task::batch([main, read]);
                 }
                 if state.loading_messages {
                     return Task::none();
@@ -23228,6 +23234,12 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
 
             state.media.cancel_queued();
             state.selected_chat = Some(chat_id.clone());
+            let prefs_save = if state.session.is_some() {
+                state.preferences.last_selected_chat = Some(chat_id.clone());
+                state.save_preferences()
+            } else {
+                Task::none()
+            };
             state.restore_draft();
             state.history_before = None;
             state.history_viewport = None;
@@ -23255,7 +23267,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                 })
             } else { Task::none() };
             let Some(session) = state.session.clone() else {
-                return restore_scroll;
+                return Task::batch([restore_scroll, prefs_save]);
             };
             if cached {
                 state.syncing_messages = true;
@@ -23276,6 +23288,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                         move |result| AppMessage::RefreshedMessages(epoch, chat_id.clone(), result)),
                     receipts_task,
                     pinned_task,
+                    prefs_save,
                 ]);
             }
             state.loading_messages = true;
@@ -23291,6 +23304,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                 load_chat_messages_task(state, session, chat_id, user_id),
                 receipts_task,
                 pinned_task,
+                prefs_save,
             ])
         }
         AppMessage::SearchChanged(search) => {
@@ -24971,11 +24985,34 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             state.company_name = loaded.company_name;
             state.chats = graph::reconcile_chat_directory(&[], loaded.chats, None);
             sync_active_calls_from_chats(state);
+            for chat in &state.chats {
+                if let Some(frontier) = &chat.read_frontier {
+                    state
+                        .read_frontiers
+                        .entry(chat.id.clone())
+                        .or_insert_with(|| frontier.clone());
+                }
+            }
             state.selected_chat = state
-                .chats
-                .iter()
-                .find(|chat| chat.hidden != Some(true))
+                .preferences
+                .last_selected_chat
+                .as_deref()
+                .and_then(|saved| {
+                    state
+                        .chats
+                        .iter()
+                        .find(|chat| chat.id == saved && chat.hidden != Some(true))
+                })
+                .or_else(|| state.chats.iter().find(|chat| chat.hidden != Some(true)))
                 .map(|chat| chat.id.clone());
+            let selected_unread = state.selected_chat.as_ref().is_some_and(|selected| {
+                state
+                    .chats
+                    .iter()
+                    .any(|chat| &chat.id == selected && chat.unread == Some(true))
+            });
+            state.startup_read_hold =
+                if selected_unread { state.selected_chat.clone() } else { None };
             let presence_task = Task::batch([state.presence_refresh_task(false), state.automatic_presence_task()]);
             state.restore_draft();
             let drafts_task = Task::batch([state.load_drafts(),state.load_chat_organization()]);
@@ -25382,15 +25419,22 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
         }
         AppMessage::UndoDraft => state.step_draft_history(false),
         AppMessage::RedoDraft => state.step_draft_history(true),
-        AppMessage::DraftChanged(draft) => {
-            let draft = state.without_superseded_prefix(draft);
+        AppMessage::DraftChanged(input) => {
+            let input = state.without_superseded_prefix(input);
+            let input_caret = mention_composer::edit_cursor(&state.draft, &input);
+            let (draft, mention_caret) = emoji::expand_text_emoticons(&input, input_caret);
             let changed = state.draft != draft;
+            let release_read_hold = changed
+                && state.startup_read_hold.is_some()
+                && state.startup_read_hold.as_deref() == state.selected_chat.as_deref();
+            if release_read_hold {
+                state.startup_read_hold = None;
+            }
             if changed {
                 state.send_after_clipboard_ready = None;
                 state.record_draft_undo();
             }
             let was_editor=state.composer_uses_editor();
-            let mention_caret=mention_composer::edit_cursor(&state.draft,&draft);
             if let Some(key) = state.draft_key() {
                 state
                     .draft_formatting
@@ -25420,7 +25464,16 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             state.remember_draft();
             if changed {
                 state.mark_drafts_dirty();
-                return Task::batch([state.typing_indicator_task(),mention_task,focus]);
+                let read = if release_read_hold {
+                    state
+                        .selected_chat
+                        .clone()
+                        .map(|chat| mark_chat_read_task(state, &chat))
+                        .unwrap_or_else(Task::none)
+                } else {
+                    Task::none()
+                };
+                return Task::batch([state.typing_indicator_task(),mention_task,focus,read]);
             }
             Task::batch([mention_task,focus])
         }
@@ -25475,7 +25528,17 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                 .and_then(|key| state.draft_active_highlights.get(key))
                 .copied();
             state.composer_content.perform(action);
-            let draft = state.composer_content.text();
+            let raw_draft = state.composer_content.text();
+            let caret = message_body::editor_cursor_range(
+                &raw_draft,
+                state.composer_content.cursor(),
+            ).1;
+            let (draft, expanded_caret) = emoji::expand_text_emoticons(&raw_draft, caret);
+            if draft != raw_draft {
+                state.composer_content = crate::composer_decorations::Content::with_text(&draft);
+                state.composer_content
+                    .move_to(message_body::editor_cursor_at(&draft, expanded_caret));
+            }
             let changed = draft != previous;
             if changed {
                 state.send_after_clipboard_ready = None;
@@ -26204,7 +26267,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                 return Task::none();
             }
             state.send_after_clipboard_ready = None;
-            let content = state.draft.clone();
+            let (content, _) = emoji::expand_text_emoticons(&state.draft, usize::MAX);
             let has_document = state
                 .draft_key()
                 .and_then(|key| state.document_drafts.get(&key))
@@ -26337,7 +26400,10 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             if content.trim().is_empty() {
                 return Task::none();
             }
-            let formatting = state.active_formatting();
+            let mut formatting = state.active_formatting();
+            if content != state.draft {
+                formatting.adjust_after_edit(&state.draft, &content);
+            }
             let formatted = !formatting.is_empty();
             let document = message_body::Document::from_editor(&content, &formatting);
             let html = mentions::fingerprint(&document,state.selected_chat.as_deref().unwrap_or_default());
@@ -26820,6 +26886,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             state.pending_conversation_search = None;
             state.conversation_search_feedback = None;
             state.read_frontiers.clear();
+            state.startup_read_hold = None;
             state.read_receipts.clear();
             state.read_receipts_syncing = false;
             state.image_viewer = None;
@@ -31005,6 +31072,84 @@ mod tests {
         assert!(state.activity_items[0].is_read);
         assert!(!state.activity_items[1].is_read);
         assert_eq!(activity::unread_count(&state.activity_items), 1);
+    }
+
+    #[test]
+    fn typing_expands_emoticons_in_both_composer_paths_and_releases_startup_unread_hold() {
+        let mut plain = TeamsApp::from_client_id(String::new());
+        drop(update(&mut plain, AppMessage::DraftChanged("oi :D".into())));
+        assert_eq!(plain.draft, "oi 😄");
+        assert_eq!(plain.composer_content.text(), "oi 😄");
+        let mut rich = TeamsApp::from_client_id(String::new());
+        rich.formatting_open = true;
+        rich.composer_content = crate::composer_decorations::Content::with_text("");
+        for character in [':', 'D'] {
+            let _ = update(
+                &mut rich,
+                AppMessage::DraftAction(text_editor::Action::Edit(text_editor::Edit::Insert(character))),
+            );
+        }
+        assert_eq!(rich.draft, "😄");
+        assert_eq!(rich.composer_content.text(), "😄");
+
+        let mut state = TeamsApp::from_client_id(String::new());
+        state.demo_mode = true;
+        state.section = Section::Chats;
+        state.window_focused = true;
+        state.follow_tail = true;
+        let chat_id = "chat-offline".to_owned();
+        state.selected_chat = Some(chat_id.clone());
+        state.messages = vec![GraphMessage { id: "1797000000000".into(), ..Default::default() }];
+        state.chats.push(ChatSummary {
+            id: chat_id.clone(),
+            unread: Some(true),
+            ..Default::default()
+        });
+        state.startup_read_hold = Some(chat_id.clone());
+        let _ = mark_chat_read_task(&mut state, &chat_id);
+        assert!(!state.read_frontiers.contains_key(&chat_id));
+        assert_eq!(
+            state.chats.iter().find(|chat| chat.id == chat_id).and_then(|chat| chat.unread),
+            Some(true)
+        );
+        drop(update(&mut state, AppMessage::DraftChanged("oi".into())));
+        assert!(state.read_frontiers.contains_key(&chat_id));
+    }
+
+    #[test]
+    fn startup_restores_the_last_chat_seeds_read_horizons_and_holds_unread_receipts() {
+        let mut state = TeamsApp::from_client_id(String::new());
+        state.preferences.last_selected_chat = Some("chat-b".into());
+        let session = TeamsSession::test_fixture();
+        let loaded = LoadedChats {
+            session,
+            user_id: "owner".into(),
+            user_name: "Me".into(),
+            user_email: String::new(),
+            company_name: String::new(),
+            chats: vec![
+                ChatSummary {
+                    id: "chat-a".into(),
+                    last_message_time: Some("2026-11-03T10:00:00Z".into()),
+                    unread: Some(false),
+                    ..Default::default()
+                },
+                ChatSummary {
+                    id: "chat-b".into(),
+                    last_message_time: Some("2026-11-03T10:01:00Z".into()),
+                    unread: Some(true),
+                    read_frontier: Some("m-old".into()),
+                    ..Default::default()
+                },
+            ],
+        };
+        let _ = update_inner(&mut state, AppMessage::ChatsLoaded(Ok(loaded)));
+        assert_eq!(state.selected_chat.as_deref(), Some("chat-b"));
+        assert_eq!(state.startup_read_hold.as_deref(), Some("chat-b"));
+        assert_eq!(
+            state.read_frontiers.get("chat-b").map(String::as_str),
+            Some("m-old")
+        );
     }
 
     #[test]
