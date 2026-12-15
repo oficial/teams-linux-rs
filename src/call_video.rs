@@ -34,6 +34,7 @@ struct State {
     available: AtomicBool,
     failed: AtomicBool,
     capture_failed: AtomicBool,
+    capture_error: Mutex<Option<String>>,
     capture_ready: AtomicBool,
     capture_worker: AtomicBool,
     capture_active: AtomicBool,
@@ -96,6 +97,7 @@ impl Control {
                 self.0.encoded.lock().unwrap_or_else(|e| e.into_inner()).clear();
             } else {
                 self.0.capture_failed.store(false, Ordering::Release);
+                *self.0.capture_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
             }
         }
         if on {
@@ -112,6 +114,8 @@ impl Control {
         {
             self.0.capture_worker.store(false, Ordering::Release);
             self.0.capture_failed.store(true, Ordering::Release);
+            *self.0.capture_error.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some("Não foi possível iniciar a thread da câmera.".into());
         }
     }
     pub fn capture_ready(&self) -> bool {
@@ -119,6 +123,13 @@ impl Control {
     }
     pub fn capture_failed(&self) -> bool {
         self.0.capture_failed.load(Ordering::Acquire)
+    }
+    pub fn capture_error(&self) -> Option<String> {
+        self.0
+            .capture_error
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
     }
     pub fn enabled(&self) -> bool {
         self.0.wanted.load(Ordering::Acquire)
@@ -141,6 +152,7 @@ impl Control {
         if has_device {
             self.0.failed.store(false, Ordering::Release);
             self.0.capture_failed.store(false, Ordering::Release);
+            *self.0.capture_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
     }
     pub fn prepare_send(&self) {
@@ -311,10 +323,22 @@ fn capture_current(state: &State, generation: u64) -> bool {
     state.wanted.load(Ordering::Acquire)
         && state.capture_generation.load(Ordering::Acquire) == generation
 }
-fn capture_failure(state: &State, generation: u64) {
+fn bounded_error(message: &str) -> String {
+    message
+        .chars()
+        .filter(|character| !character.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(240)
+        .collect()
+}
+fn capture_failure(state: &State, generation: u64, error: impl Into<String>) {
     let _transition = state.capture_transition.lock().unwrap_or_else(|e| e.into_inner());
     if !capture_current(state, generation) { return; }
+    let message: String = error.into();
     state.capture_failed.store(true, Ordering::Release);
+    *state.capture_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(bounded_error(&message));
     state.capture_ready.store(false, Ordering::Release);
     state.wanted.store(false, Ordering::Release);
     state.capture_generation.fetch_add(1, Ordering::AcqRel);
@@ -349,7 +373,7 @@ fn capture_loop(owner: Weak<State>) {
         if generation != next_generation || !enabled || restart {
             if let Some(previous) = encoder.take() { previous.stop(); }
             decoder = None;
-            if let Some(preview) = live.take() { preview.stop(); }
+            if let Some(preview) = live.take() { preview.stop_and_wait(Duration::from_millis(500)); }
             state.capture_active.store(false, Ordering::Release);
             generation = next_generation;
         }
@@ -371,7 +395,7 @@ fn capture_loop(owner: Weak<State>) {
             if live.is_none() {
                 let device = state.device.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 let Some(device) = device else {
-                    capture_failure(&state, generation);
+                    capture_failure(&state, generation, "A câmera selecionada não está disponível.");
                     continue;
                 };
                 if !capture_current(&state, generation) || Arc::strong_count(&state) == 1 { continue; }
@@ -384,11 +408,15 @@ fn capture_loop(owner: Weak<State>) {
                         crate::live_trace::record("call_video_preview", 0, 1, 0);
                         live = Some(preview);
                     }
-                    Err(_) => { capture_failure(&state, generation); continue; }
+                    Err(error) => { capture_failure(&state, generation, error); continue; }
                 }
             }
             if live.as_ref().is_some_and(|preview| preview.failed()) {
-                capture_failure(&state, generation);
+                let reason = live
+                    .as_ref()
+                    .and_then(|preview| preview.error())
+                    .unwrap_or_else(|| "A captura de vídeo parou.".into());
+                capture_failure(&state, generation, reason);
                 continue;
             }
             if let Some(frame) = live.as_ref().and_then(|preview| preview.take_frame()) {
@@ -399,11 +427,16 @@ fn capture_loop(owner: Weak<State>) {
             std::thread::sleep(Duration::from_millis(5));
             continue;
         }
-        if let Some(preview) = live.take() { preview.stop(); }
+        if let Some(preview) = live.take() {
+            if !preview.stop_and_wait(Duration::from_millis(500)) {
+                capture_failure(&state, generation, "A câmera está em uso por outro aplicativo.");
+                continue;
+            }
+        }
         if encoder.is_none() && !injected {
             let device = state.device.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let Some(device) = device else {
-                capture_failure(&state, generation);
+                capture_failure(&state, generation, "A câmera selecionada não está disponível.");
                 continue;
             };
             let selected = backend.map(Ok).unwrap_or_else(Encoder::probe);
@@ -424,7 +457,7 @@ fn capture_loop(owner: Weak<State>) {
                     }, 0);
                     encoder = Some(created);
                 }
-                Err(_) => { capture_failure(&state, generation); continue; }
+                Err(error) => { capture_failure(&state, generation, error); continue; }
             }
         }
         let mut unit = None;
@@ -447,7 +480,14 @@ fn capture_loop(owner: Weak<State>) {
                 }
             }
         }
-        if ended { capture_failure(&state, generation); continue; }
+        if ended {
+            let reason = encoder
+                .as_ref()
+                .and_then(|source| source.error())
+                .unwrap_or_else(|| "O codificador de vídeo parou.".into());
+            capture_failure(&state, generation, reason);
+            continue;
+        }
         state.capture_active.store(true, Ordering::Release);
         if let Some(unit) = unit {
             if decoder.is_none() && unit.keyframe {
@@ -470,7 +510,7 @@ fn capture_loop(owner: Weak<State>) {
         std::thread::sleep(Duration::from_millis(5));
     }
     if let Some(encoder) = encoder { encoder.stop(); }
-    if let Some(preview) = live.take() { preview.stop(); }
+    if let Some(preview) = live.take() { preview.stop_and_wait(Duration::from_millis(500)); }
     drop(decoder);
     if let Some(state) = owner.upgrade() {
         state.capture_active.store(false, Ordering::Release);

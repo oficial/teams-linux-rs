@@ -184,6 +184,7 @@ pub struct Snapshot {
     pub camera_receiving: bool,
     pub camera_capture_ready: bool,
     pub camera_capture_failed: bool,
+    pub camera_capture_error: Option<String>,
     pub blur_backend: Option<crate::background_blur::BlurBackend>,
     pub camera_negotiation_pending: bool,
     pub camera_negotiation_failure: Option<CameraFailure>,
@@ -215,6 +216,7 @@ impl Default for Snapshot {
             camera_available:false,camera_enabled:false,camera_sending:false,camera_failed:false,camera_receiving:false,
             camera_capture_ready: false,
             camera_capture_failed: false,
+            camera_capture_error: None,
             blur_backend: None,
             camera_negotiation_pending: false,
             camera_negotiation_failure: None,
@@ -693,6 +695,7 @@ impl Client {
         snapshot.camera_receiving=self.video.receiving();
         snapshot.camera_capture_ready=self.video.capture_ready();
         snapshot.camera_capture_failed=self.video.capture_failed();
+        snapshot.camera_capture_error=self.video.capture_error();
         snapshot.blur_backend=self.video.blur_backend();
         snapshot
     }
