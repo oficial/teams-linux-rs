@@ -17,6 +17,50 @@ use std::{
 const MAX_BUFFER: usize = 2 * 1024 * 1024;
 const QUEUE: usize = 3;
 
+/// V4L2 serialises streaming, not opening: `uvcvideo` happily accepts several
+/// `open()` calls and only fails at stream start. Asking the kernel "can I open
+/// this?" therefore proves nothing. Instead, watch the file descriptors of every
+/// process until nobody holds the node, so a capture that is still shutting down
+/// (the pre-join preview, the previous encoder) cannot race the next one.
+pub(crate) fn wait_device_free(path: &str, timeout: Duration) -> bool {
+    let node = Path::new(path);
+    if !node.exists() {
+        return true;
+    }
+    let deadline = Instant::now() + timeout;
+    loop {
+        if !device_is_held(node) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+}
+
+/// Any process (including one of our own `ffmpeg` children) with the node open.
+fn device_is_held(node: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().filter(|name| name.bytes().all(|b| b.is_ascii_digit())) else {
+            continue;
+        };
+        let Ok(descriptors) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+            continue;
+        };
+        for descriptor in descriptors.flatten() {
+            if std::fs::read_link(descriptor.path()).is_ok_and(|target| target == node) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backend {
     Vaapi,
@@ -36,6 +80,7 @@ pub struct AccessUnit {
 pub struct Encoder {
     stop: Arc<AtomicBool>,
     worker: Option<thread::JoinHandle<()>>,
+    error: Arc<Mutex<Option<String>>>,
     pub frames: mpsc::Receiver<AccessUnit>,
     pub backend: Backend,
 }
@@ -186,6 +231,9 @@ impl Encoder {
         if path.is_empty() || path.len() > 4 || !path.bytes().all(|b| b.is_ascii_digit()) {
             return Err("Câmera inválida.");
         }
+        if !wait_device_free(&device.path, Duration::from_millis(800)) {
+            return Err("A câmera está em uso por outro aplicativo.");
+        }
         let mut command = base(backend);
         command.args([
             "-f",
@@ -210,12 +258,22 @@ impl Encoder {
         }
         Err("Nenhum codificador H.264 funcional foi encontrado.")
     }
+    /// Fixtures need a working software H.264 encoder, but distributions ship
+    /// ffmpeg with different ones (Arch has libx264, not libopenh264).
+    #[cfg(test)]
+    pub(crate) fn synthetic_backend() -> Result<Backend, &'static str> {
+        [Backend::OpenH264, Backend::X264]
+            .into_iter()
+            .find(|backend| supported(*backend))
+            .ok_or("Nenhum codificador de teste disponível.")
+    }
     #[cfg(test)]
     pub fn synthetic() -> Result<Self, &'static str> {
-        let mut command = base(Backend::OpenH264);
+        let backend = Self::synthetic_backend()?;
+        let mut command = base(backend);
         command.args(["-re", "-f", "lavfi", "-i", "testsrc2=size=640x480:rate=15"]);
-        output(&mut command, Backend::OpenH264);
-        Self::spawn(command, Backend::OpenH264)
+        output(&mut command, backend);
+        Self::spawn(command, backend)
     }
     fn spawn(mut command: Command, backend: Backend) -> Result<Self, &'static str> {
         let mut process = Process(
@@ -228,6 +286,14 @@ impl Encoder {
             .stdout
             .take()
             .ok_or("A câmera não forneceu vídeo.")?;
+        let error = Arc::new(Mutex::new(None::<String>));
+        let stderr_reader = process.0.stderr.take().and_then(|stderr| {
+            let sink = error.clone();
+            thread::Builder::new()
+                .name("teams-encoder-stderr".into())
+                .spawn(move || collect_stderr(stderr, &sink))
+                .ok()
+        });
         let fd = reader.as_raw_fd();
         let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
         if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
@@ -243,7 +309,7 @@ impl Encoder {
                 let mut buffer = [0u8; 16384];
                 let mut await_key = true;
                 let mut last_bytes = Instant::now();
-                while !worker_stop.load(Ordering::Acquire) {
+                'encode: while !worker_stop.load(Ordering::Acquire) {
                     match reader.read(&mut buffer) {
                         Ok(0) => break,
                         Ok(count) => {
@@ -258,7 +324,7 @@ impl Encoder {
                                 match sender.try_send(unit) {
                                     Ok(()) => await_key = false,
                                     Err(mpsc::TrySendError::Full(_)) => await_key = true,
-                                    Err(mpsc::TrySendError::Disconnected(_)) => return,
+                                    Err(mpsc::TrySendError::Disconnected(_)) => break 'encode,
                                 }
                             }
                         }
@@ -275,11 +341,16 @@ impl Encoder {
                     }
                 }
                 // Process guard kills and reaps on every exit, including failure.
+                drop(process);
+                if let Some(reader) = stderr_reader {
+                    let _ = reader.join();
+                }
             })
             .map_err(|_| "Não foi possível iniciar o worker de vídeo.")?;
         Ok(Self {
             stop,
             worker: Some(worker),
+            error,
             frames,
             backend,
         })
@@ -288,6 +359,32 @@ impl Encoder {
         self.stop.store(true, Ordering::Release);
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
+        }
+    }
+    /// Last error lines ffmpeg wrote before the encoder stopped.
+    pub fn error(&self) -> Option<String> {
+        self.error.lock().ok().and_then(|slot| slot.clone())
+    }
+}
+/// Keep a bounded, single-line copy of ffmpeg's stderr so a failed encode can
+/// say why instead of only that it failed.
+fn collect_stderr(mut reader: impl Read, sink: &Mutex<Option<String>>) {
+    let mut kept = Vec::new();
+    let mut buffer = [0u8; 256];
+    while let Ok(count) = reader.read(&mut buffer) {
+        if count == 0 {
+            break;
+        }
+        let room = 2048usize.saturating_sub(kept.len());
+        if room > 0 {
+            kept.extend_from_slice(&buffer[..count.min(room)]);
+        }
+    }
+    let raw = String::from_utf8_lossy(&kept);
+    let text = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if !text.is_empty() {
+        if let Ok(mut slot) = sink.lock() {
+            *slot = Some(text);
         }
     }
 }
@@ -310,7 +407,7 @@ fn encoder_command(vaapi: Option<&Vaapi>) -> Command {
         .args(["-nostdin", "-hide_banner", "-loglevel", "error"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     if let Some(vaapi) = vaapi {
         command.arg("-vaapi_device").arg(&vaapi.device);
         if let Some(dir) = &vaapi.driver {
@@ -770,18 +867,40 @@ mod tests {
     }
     #[test]
     fn synthetic_cpu_encoder_produces_real_h264_and_stops_without_camera_access() {
-        let mut command = base(Backend::OpenH264);
+        let backend = Encoder::synthetic_backend().unwrap();
+        let mut command = base(backend);
         command.args(["-re", "-f", "lavfi", "-i", "testsrc2=size=640x480:rate=15"]);
-        output(&mut command, Backend::OpenH264);
-        let encoder = Encoder::spawn(command, Backend::OpenH264).unwrap();
+        output(&mut command, backend);
+        let encoder = Encoder::spawn(command, backend).unwrap();
         let unit = encoder.frames.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(unit.keyframe);
         assert!(unit.nals.iter().any(|n| n[0] & 31 == 7));
         encoder.stop();
     }
     #[test]
+    fn encoder_keeps_ffmpeg_stderr_when_the_device_cannot_open() {
+        let device = crate::video::CameraDevice {
+            path: "/dev/video999".into(),
+            label: "missing".into(),
+        };
+        let encoder = Encoder::start(&device, Encoder::synthetic_backend().unwrap()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match encoder.frames.try_recv() {
+                Ok(_) => {}
+                Err(mpsc::TryRecvError::Empty) if Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(10))
+                }
+                Err(_) => break,
+            }
+        }
+        let error = encoder.error().expect("ffmpeg stderr must be kept");
+        assert!(error.contains("/dev/video999"), "unexpected error: {error}");
+    }
+    #[test]
     fn widescreen_decode_preserves_aspect_instead_of_stretching() {
-        let mut command = base(Backend::OpenH264);
+        let backend = Encoder::synthetic_backend().unwrap();
+        let mut command = base(backend);
         command.args([
             "-re",
             "-f",
@@ -789,8 +908,8 @@ mod tests {
             "-i",
             "color=c=red:size=640x360:rate=15",
         ]);
-        output(&mut command, Backend::OpenH264);
-        let encoder = Encoder::spawn(command, Backend::OpenH264).unwrap();
+        output(&mut command, backend);
+        let encoder = Encoder::spawn(command, backend).unwrap();
         let decoder = Decoder::start().unwrap();
         let deadline = Instant::now() + Duration::from_secs(6);
         let frame = loop {
@@ -840,6 +959,24 @@ mod tests {
         let found = render_devices(&dir);
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(found, [dir.join("renderD128"), dir.join("renderD129")]);
+    }
+    #[test]
+    fn an_open_node_counts_as_busy_until_its_last_holder_closes_it() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory =
+            std::env::temp_dir().join(format!("teams-v4l2-{}-{stamp}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let node = directory.join("video0");
+        let holder = std::fs::File::create(&node).unwrap();
+        assert!(device_is_held(&node), "an open descriptor must be seen");
+        assert!(!wait_device_free(&node.to_string_lossy(), Duration::from_millis(40)));
+        drop(holder);
+        assert!(!device_is_held(&node), "a closed descriptor must not block");
+        assert!(wait_device_free(&node.to_string_lossy(), Duration::from_millis(40)));
+        let _ = std::fs::remove_dir_all(&directory);
     }
     #[test]
     fn gpu_h264_encode_and_decode_use_vaapi() {

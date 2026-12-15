@@ -2858,15 +2858,20 @@ fn audio_panel<'a>(state: &'a TeamsApp, snapshot: &'a crate::native_call::Snapsh
         .style(ui_surface(Tone::Surface, true, 12.0)).into()
 }
 
-fn camera_notice(snapshot: &crate::native_call::Snapshot) -> Option<&'static str> {
+fn camera_notice(snapshot: &crate::native_call::Snapshot) -> Option<String> {
     if snapshot.camera_capture_failed {
-        Some(tr("Could not open the selected camera. Audio is still available."))
+        let mut message = tr("Could not open the selected camera. Audio is still available.").to_owned();
+        if let Some(detail) = snapshot.camera_capture_error.as_deref().filter(|detail| !detail.is_empty()) {
+            message.push_str(" — ");
+            message.push_str(detail);
+        }
+        Some(message)
     } else if let Some(failure) = snapshot.camera_negotiation_failure {
-        Some(failure.message())
+        Some(failure.message().to_owned())
     } else if snapshot.camera_enabled && !snapshot.camera_capture_ready {
-        Some(tr("Starting the camera…"))
+        Some(tr("Starting the camera…").to_owned())
     } else if snapshot.camera_enabled && !snapshot.camera_sending {
-        Some(tr("Your preview is ready. Connecting video to the call…"))
+        Some(tr("Your preview is ready. Connecting video to the call…").to_owned())
     } else {
         None
     }
@@ -2966,7 +2971,7 @@ fn camera_panel<'a>(
         background_blur_controls(state.preferences.background_blur, blur_backend, true),
         crate::divider(),
         text(tr("Choose your camera before joining the meeting.")).size(12).style(ui_text(Tone::Secondary)),
-        text(camera_notice(snapshot).unwrap_or("")).size(12).style(ui_text(Tone::Secondary)),
+        text(camera_notice(snapshot).unwrap_or_default()).size(12).style(ui_text(Tone::Secondary)),
     ].spacing(10).padding(16);
     container(iced::widget::scrollable(content).height(Fill)).width(width).height(height)
         .style(ui_surface(Tone::Surface, true, 12.0)).into()

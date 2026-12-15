@@ -149,6 +149,7 @@ struct Inner {
     cancel: Arc<AtomicBool>,
     ended: Arc<AtomicBool>,
     latest: Arc<Mutex<Latest>>,
+    error: Arc<Mutex<Option<String>>>,
     started: Instant,
 }
 impl Drop for Inner {
@@ -182,6 +183,9 @@ impl Preview {
             return Err("A câmera selecionada não está disponível.".into());
         }
         let hd_mjpeg = supports_hd_mjpeg(&device.path);
+        if !crate::camera_codec::wait_device_free(&device.path, Duration::from_millis(600)) {
+            return Err("A câmera está em uso por outro aplicativo.".into());
+        }
         let mut cmd = Command::new("ffmpeg");
         cmd.args([
             "-hide_banner",
@@ -231,6 +235,9 @@ impl Preview {
             return Err("A câmera selecionada não está disponível.".into());
         }
         let hd_mjpeg = supports_hd_mjpeg(&device.path);
+        if !crate::camera_codec::wait_device_free(&device.path, Duration::from_millis(600)) {
+            return Err("A câmera está em uso por outro aplicativo.".into());
+        }
         let mut cmd = Command::new("ffmpeg");
         cmd.args([
             "-hide_banner",
@@ -264,7 +271,7 @@ impl Preview {
         } else {
             cmd.args(["-framerate", "30", "-video_size", "640x480"]);
         }
-        cmd.args(["-thread_queue_size", "1", "-i", &device.path]);
+        cmd.args(["-i", &device.path]);
         Self::spawn(cmd, cancellation, false, !hd_mjpeg, blur)
     }
     /// Offline fixture source: no device, account or remote transport.
@@ -324,7 +331,7 @@ impl Preview {
             .args(["-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         // Linux kills capture if the application (or its persistent spawning
         // worker) exits before asynchronous cleanup can run.
         use std::os::unix::process::CommandExt;
@@ -346,10 +353,19 @@ impl Preview {
             .stdout
             .take()
             .ok_or("Não foi possível ler a câmera.")?;
+        let error = Arc::new(Mutex::new(None::<String>));
+        let stderr_reader = child.stderr.take().and_then(|stderr| {
+            let sink = error.clone();
+            thread::Builder::new()
+                .name("teams-camera-stderr".into())
+                .spawn(move || collect_stderr(stderr, &sink))
+                .ok()
+        });
         let preview = Self(Arc::new(Inner {
             cancel: cancellation.0.clone(),
             ended: Arc::new(AtomicBool::new(false)),
             latest: Arc::new(Mutex::new(Latest::default())),
+            error,
             started: Instant::now(),
         }));
         let owned = Arc::new(Mutex::new(Some(child)));
@@ -373,6 +389,9 @@ impl Preview {
                 }
                 let _ = child.kill();
                 let _ = child.wait();
+                if let Some(reader) = stderr_reader {
+                    let _ = reader.join();
+                }
                 ended.store(true, Ordering::Release);
             })
             .is_err()
@@ -411,6 +430,20 @@ impl Preview {
             latest.frame = None;
         }
     }
+    /// Stop and wait for the lifecycle worker to reap ffmpeg. V4L2 serialises
+    /// streaming, so whoever opens the node next (encoder or a new preview)
+    /// must not race a capture that is still shutting down.
+    pub fn stop_and_wait(&self, timeout: Duration) -> bool {
+        self.stop();
+        let deadline = Instant::now() + timeout;
+        while !self.0.ended.load(Ordering::Acquire) {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        true
+    }
     pub fn failed(&self) -> bool {
         self.0.ended.load(Ordering::Acquire)
             || (self
@@ -419,6 +452,36 @@ impl Preview {
                 .lock()
                 .map(|s| s.last_frame.unwrap_or(self.0.started).elapsed() > Duration::from_secs(6))
                 .unwrap_or(true))
+    }
+    /// Last error lines ffmpeg wrote before the capture stopped.
+    pub fn error(&self) -> Option<String> {
+        self.0
+            .error
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+    }
+}
+/// Keep a bounded, single-line copy of ffmpeg's stderr so a failed capture
+/// can say why instead of only that it failed.
+fn collect_stderr(mut reader: impl Read, sink: &Mutex<Option<String>>) {
+    let mut kept = Vec::new();
+    let mut buffer = [0u8; 256];
+    while let Ok(count) = reader.read(&mut buffer) {
+        if count == 0 {
+            break;
+        }
+        let room = 2048usize.saturating_sub(kept.len());
+        if room > 0 {
+            kept.extend_from_slice(&buffer[..count.min(room)]);
+        }
+    }
+    let raw = String::from_utf8_lossy(&kept);
+    let text = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if !text.is_empty() {
+        if let Ok(mut slot) = sink.lock() {
+            *slot = Some(text);
+        }
     }
 }
 fn read_frames(
@@ -565,6 +628,7 @@ mod tests {
             cancel: cancel.clone(),
             ended: Arc::new(AtomicBool::new(false)),
             latest: Arc::new(Mutex::new(Latest::default())),
+            error: Arc::new(Mutex::new(None)),
             started: Instant::now(),
         }));
         let clone = preview.clone();
