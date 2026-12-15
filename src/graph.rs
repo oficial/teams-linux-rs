@@ -32,6 +32,8 @@ pub struct ChatSummary {
     pub hidden: Option<bool>,
     /// Explicit service marker only; None means this response did not expose it.
     pub unread: Option<bool>,
+    /// Last message the user had read on the service, from the read horizon.
+    pub read_frontier: Option<String>,
     /// Active call metadata from `threadProperties.awareness_conversationLiveState` or `activeMeetup`.
     pub active_call: Option<ost::api::ActiveCallInfo>,
     /// True when the latest conversation response included `threadProperties`.
@@ -205,6 +207,7 @@ pub fn self_chat_summary(owner: &str, own_name: &str) -> ChatSummary {
         muted: None,
         hidden: Some(false),
         unread: Some(false),
+        read_frontier: None,
         active_call: None,
         has_thread_properties: false,
     }
@@ -249,6 +252,9 @@ pub fn reconcile_chat_directory(
             if chat.unread.is_none() {
                 chat.unread = chats[index].unread;
             }
+            if chat.read_frontier.is_none() {
+                chat.read_frontier = chats[index].read_frontier.clone();
+            }
             chats[index] = chat;
         } else {
             if chat.muted.is_none() {
@@ -268,6 +274,12 @@ pub fn reconcile_chat_directory(
                     .iter()
                     .find(|prior| prior.id == chat.id)
                     .and_then(|prior| prior.unread);
+            }
+            if chat.read_frontier.is_none() {
+                chat.read_frontier = previous
+                    .iter()
+                    .find(|prior| prior.id == chat.id)
+                    .and_then(|prior| prior.read_frontier.clone());
             }
             indices.insert(chat.id.clone(), chats.len());
             chats.push(chat);
@@ -696,6 +708,7 @@ where
         muted: None,
         hidden: None,
         unread: None,
+        read_frontier: None,
         active_call: None,
         has_thread_properties: false,
     })
@@ -1001,6 +1014,7 @@ where
         muted: None,
         hidden: None,
         unread: None,
+        read_frontier: None,
         active_call: None,
         has_thread_properties: false,
     })
@@ -1813,12 +1827,74 @@ pub fn is_system_activity_preview(preview: &str) -> bool {
         || trimmed == crate::i18n::tr("Updated the chat")
 }
 
+/// Read position in milliseconds from `properties.consumptionhorizon`.
+/// The marker carries the last read message id and the read timestamp in its
+/// first two numeric fields; use the newest positive one so both observed
+/// orders work.
+fn read_horizon_ms(horizon: &str) -> Option<i64> {
+    let mut latest: Option<i64> = None;
+    for part in horizon.split(';').take(2) {
+        let Ok(value) = part.trim().parse::<i64>() else {
+            continue;
+        };
+        if value > 0 {
+            latest = Some(latest.map_or(value, |current| current.max(value)));
+        }
+    }
+    latest
+}
+
+fn rfc3339_ms(value: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(value)
+        .ok()
+        .map(|value| value.timestamp_millis())
+}
+
+/// Combine the optional service dot, the per-user read horizon and the last
+/// message. A message that arrived after the user's read position (and is not
+/// ours or a system event) stays unread across restarts.
+fn chat_unread_value(
+    service: Option<bool>,
+    horizon: Option<&str>,
+    last_message_time: Option<&str>,
+    mine: Option<bool>,
+    system_last: bool,
+) -> Option<bool> {
+    if service == Some(true) {
+        return Some(true);
+    }
+    if mine == Some(true) || system_last {
+        return Some(false);
+    }
+    if let (Some(read), Some(arrived)) = (
+        horizon.and_then(read_horizon_ms),
+        last_message_time.and_then(rfc3339_ms),
+    ) {
+        return Some(arrived > read);
+    }
+    service
+}
+
 fn chat_summary(chat: ost::api::ChatInfo, owner: &str, own_name: &str) -> ChatSummary {
     let mine = chat.last_message_sender_mri.as_deref().and_then(|sender| {
         let owner = crate::avatars::person_id(owner)?;
         let sender = crate::avatars::person_id(sender)?;
         Some(sender == owner)
     });
+    let system_last = chat.last_message_preview.as_deref().is_some_and(|body| {
+        localize_system_preview(body).is_some() || is_system_activity_preview(body)
+    });
+    let unread = chat_unread_value(
+        chat.unread,
+        chat.read_horizon.as_deref(),
+        chat.last_message_time.as_deref(),
+        mine,
+        system_last,
+    );
+    let read_frontier = chat
+        .read_horizon
+        .as_deref()
+        .and_then(ost::api::receipt_message_id);
     let preview = chat
         .last_message_preview
         .as_deref()
@@ -1864,7 +1940,8 @@ fn chat_summary(chat: ost::api::ChatInfo, owner: &str, own_name: &str) -> ChatSu
         last_message_is_mine: mine,
         muted: chat.muted,
         hidden: chat.hidden,
-        unread: chat.unread,
+        unread,
+        read_frontier,
         active_call: if self_chat { None } else { chat.active_call },
         has_thread_properties: chat.has_thread_properties,
         id: chat.id,
@@ -3078,7 +3155,7 @@ mod tests {
         let info = |sender: Option<&str>| ost::api::ChatInfo {
             id: "chat".into(), name: "Chat".into(), peer_name_verified: false,
             is_group: false, picture: None, is_meeting: false, active_call: None, has_thread_properties: false, muted: None,
-            hidden: None, unread: None, last_message_time: None,
+            hidden: None, unread: None, read_horizon: None, last_message_time: None,
             last_message_sender: Some("Identical display name".into()),
             last_message_sender_mri: sender.map(str::to_owned), last_message_preview: None,
         };
@@ -3093,7 +3170,7 @@ mod tests {
         let info = |sender: Option<&str>, group: bool| ost::api::ChatInfo {
             id: "chat".into(), name: "Chat".into(), peer_name_verified: false,
             is_group: group, picture: None, is_meeting: false, active_call: None, has_thread_properties: false, muted: None,
-            hidden: None, unread: None, last_message_time: None,
+            hidden: None, unread: None, read_horizon: None, last_message_time: None,
             last_message_sender: Some("Nome Da Conta".into()),
             last_message_sender_mri: sender.map(str::to_owned),
             last_message_preview: Some("tá usando?".into()),
@@ -3117,6 +3194,46 @@ mod tests {
     }
 
     #[test]
+    fn read_horizon_marks_offline_messages_unread_across_restarts() {
+        let owner = "11111111-1111-1111-1111-111111111111";
+        let peer = "8:orgid:22222222-2222-2222-2222-222222222222";
+        let info = |horizon: &str, time: &str, sender: &str, preview: &str| ost::api::ChatInfo {
+            id: "19:chat@thread.v2".into(),
+            name: "Chat".into(),
+            peer_name_verified: false,
+            is_group: true,
+            picture: None,
+            is_meeting: false,
+            active_call: None,
+            has_thread_properties: false,
+            muted: None,
+            hidden: None,
+            unread: None,
+            read_horizon: Some(horizon.into()),
+            last_message_time: Some(time.into()),
+            last_message_sender: Some("Ana".into()),
+            last_message_sender_mri: Some(sender.into()),
+            last_message_preview: Some(preview.into()),
+        };
+        // Horizon: last read message id; read timestamp 2023-11-14T22:13:20Z.
+        let horizon = "m-old;1700000000000;c-old";
+        let newer = chat_summary(info(horizon, "2023-11-14T22:14:20Z", peer, "Oi"), owner, "Me");
+        assert_eq!(newer.unread, Some(true));
+        assert_eq!(newer.read_frontier.as_deref(), Some("m-old"));
+        let older = chat_summary(info(horizon, "2023-11-14T22:12:00Z", peer, "Oi"), owner, "Me");
+        assert_eq!(older.unread, Some(false));
+        let mine = chat_summary(info(horizon, "2023-11-14T22:14:20Z", "8:orgid:11111111-1111-1111-1111-111111111111", "Oi"), owner, "Me");
+        assert_eq!(mine.unread, Some(false));
+        let system = chat_summary(info(horizon, "2023-11-14T22:14:20Z", peer, "Added to the chat"), owner, "Me");
+        assert_eq!(system.unread, Some(false));
+        // The service dot still wins when present.
+        let mut dotted = info(horizon, "2023-11-14T22:12:00Z", peer, "Oi");
+        dotted.unread = Some(true);
+        assert_eq!(chat_summary(dotted, owner, "Me").unread, Some(true));
+        assert_eq!(read_horizon_ms("1700000000000;1700000005000;c"), Some(1_700_000_005_000));
+        assert_eq!(read_horizon_ms("0;0;0"), None);
+    }
+    #[test]
     fn system_activity_preview_is_never_prefixed_with_sender_or_raw_mri() {
         let owner = "11111111-1111-1111-1111-111111111111";
         let info = ost::api::ChatInfo {
@@ -3131,6 +3248,7 @@ mod tests {
             muted: None,
             hidden: None,
             unread: None,
+            read_horizon: None,
             last_message_time: None,
             last_message_sender: Some("Nelson".into()),
             last_message_sender_mri: Some(format!("8:orgid:{owner}")),
@@ -3532,6 +3650,7 @@ mod tests {
                 muted: None,
                 hidden: Some(false),
                 unread: Some(false),
+                read_horizon: None,
             },
             owner,
             "Alex Silva",
