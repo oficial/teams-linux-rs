@@ -1635,6 +1635,39 @@ where
     }
 }
 
+fn get_with_fresh_retry(
+    url: &str,
+    authorization: Option<&str>,
+    headers: &[(&str, &str)],
+    timeout: Duration,
+    failure: &'static str,
+) -> Result<ureq::http::Response<ureq::Body>, String> {
+    let mut perform = |client: &ureq::Agent| {
+        let mut request = client
+            .get(url)
+            .config()
+            .timeout_global(Some(timeout))
+            .build();
+        if let Some(authorization) = authorization {
+            request = request.header("Authorization", authorization);
+        }
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        request.call()
+    };
+    // GET requests share the keep-alive pool too; a socket closed by the
+    // server/NAT while idle used to make the first image load fail until the
+    // user retried manually.
+    let mut response = send_with_fresh_retry(&mut perform).map_err(|_| failure.to_owned())?;
+    let status = response.status().as_u16();
+    if status == 429 || (500..600).contains(&status) {
+        std::thread::sleep(Duration::from_millis(250));
+        response = send_with_fresh_retry(&mut perform).map_err(|_| failure.to_owned())?;
+    }
+    Ok(response)
+}
+
 fn escape(value: &str) -> String {
     value
         .replace('&', "&amp;")
@@ -2064,28 +2097,46 @@ fn download_bytes_with_timeout(
         return Err("Endereço de imagem inesperado.".into());
     }
     let (_, _, token) = session.image_credentials()?;
-    let mut response = agent()
-        .get(url)
-        .header("Authorization", &format!("skype_token {token}"))
-        .config()
-        .timeout_global(Some(timeout))
-        .build()
-        .call()
-        .map_err(|_| "Não foi possível carregar a imagem.".to_owned())?;
-    if !response.status().is_success() {
-        return Err("Imagem indisponível nesta conta.".into());
+    let auth_header = format!("skype_token {token}");
+    let mut current = url::Url::parse(url).map_err(|_| "Endereço de imagem inesperado.".to_owned())?;
+    for _ in 0..=3 {
+        if !valid_media_url(current.as_str()) {
+            return Err("Endereço de imagem inesperado.".into());
+        }
+        let mut response = get_with_fresh_retry(
+            current.as_str(),
+            Some(&auth_header),
+            &[],
+            timeout,
+            "Não foi possível carregar a imagem.",
+        )?;
+        if response.status().is_redirection() {
+            let location = response
+                .headers()
+                .get("location")
+                .and_then(|value| value.to_str().ok())
+                .ok_or_else(|| "A imagem retornou um endereço inválido.".to_owned())?;
+            current = current
+                .join(location)
+                .map_err(|_| "A imagem retornou um endereço inválido.".to_owned())?;
+            continue;
+        }
+        if !response.status().is_success() {
+            return Err("Imagem indisponível nesta conta.".into());
+        }
+        let mut bytes = Vec::new();
+        response
+            .body_mut()
+            .as_reader()
+            .take((MAX_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|_| "Download interrompido.".to_owned())?;
+        if bytes.len() > MAX_BYTES {
+            return Err("A imagem ultrapassa o limite de 32 MB.".into());
+        }
+        return Ok(bytes);
     }
-    let mut bytes = Vec::new();
-    response
-        .body_mut()
-        .as_reader()
-        .take((MAX_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)
-        .map_err(|_| "Download interrompido.".to_owned())?;
-    if bytes.len() > MAX_BYTES {
-        return Err("A imagem ultrapassa o limite de 32 MB.".into());
-    }
-    Ok(bytes)
+    Err("A imagem redirecionou muitas vezes.".into())
 }
 
 fn picker_bitmap(image: image_codec::DynamicImage) -> image_codec::RgbaImage {
@@ -2213,15 +2264,16 @@ fn download_public_gif_bytes(url: &str, timeout: Duration) -> Result<Vec<u8>, St
         if !is_public_gif_url(&current) {
             return Err("Endereço de imagem inesperado.".into());
         }
-        let mut response = agent()
-            .get(current.as_str())
-            .header("Accept", "image/webp,image/gif,image/*;q=0.8")
-            .header("User-Agent", "Mozilla/5.0")
-            .config()
-            .timeout_global(Some(timeout))
-            .build()
-            .call()
-            .map_err(|_| "Não foi possível carregar o GIF.".to_owned())?;
+        let mut response = get_with_fresh_retry(
+            current.as_str(),
+            None,
+            &[
+                ("Accept", "image/webp,image/gif,image/*;q=0.8"),
+                ("User-Agent", "Mozilla/5.0"),
+            ],
+            timeout,
+            "Não foi possível carregar o GIF.",
+        )?;
         if response.status().is_redirection() {
             let location = response
                 .headers()
@@ -3170,6 +3222,44 @@ mod tests {
         upload(&root, "image-fixture", "19:fixture", &mut picture).unwrap();
         assert_eq!(picture.png.as_slice(), original.as_slice());
         assert_eq!((picture.width, picture.height), (1280, 720));
+    }
+
+    #[test]
+    fn media_download_retries_transient_server_errors() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/image", server.server_addr());
+        let worker = std::thread::spawn(move || {
+            for status in [503u16, 200u16] {
+                let request = server.recv().unwrap();
+                let body = if status == 200 { "image-bytes" } else { "busy" };
+                request
+                    .respond(tiny_http::Response::from_string(body).with_status_code(status))
+                    .unwrap();
+            }
+        });
+        let mut response =
+            get_with_fresh_retry(&url, None, &[], Duration::from_secs(5), "falhou").unwrap();
+        assert_eq!(response.status().as_u16(), 200);
+        let mut body = String::new();
+        response
+            .body_mut()
+            .as_reader()
+            .read_to_string(&mut body)
+            .unwrap();
+        assert_eq!(body, "image-bytes");
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn failed_inline_image_completion_releases_the_running_slot_for_retry() {
+        let mut cache = MediaCache::default();
+        let url = "https://api.asm.skype.com/v1/objects/0-test/views/imgo";
+        assert!(cache.request(url));
+        assert!(!cache.request(url));
+        cache.complete(url.into(), None);
+        assert!(!cache.loading(url));
+        cache.retry(url);
+        assert!(cache.request(url));
     }
 
     #[test]
