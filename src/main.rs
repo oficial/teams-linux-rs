@@ -15441,11 +15441,14 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             }
             let epoch = state.session_epoch;
             let request_url = url.clone();
+            let failed_url = url.clone();
             Task::perform(
                 background::run_interactive_value(move || (url, images::download(session, &request_url))),
                 move |result| {
                     let (url, result) = result.unwrap_or_else(|error| {
-                        (String::new(), Err(error))
+                        // Keep the real URL when dispatch fails so the running
+                        // slot is released instead of sticking on "loading".
+                        (failed_url, Err(error))
                     });
                     AppMessage::InlineImageLoaded(epoch, url, result)
                 },
