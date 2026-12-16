@@ -179,6 +179,16 @@ impl Session {
         let healthy = Arc::new(AtomicBool::new(true));
         let running = healthy.clone();
         let output = control.clone();
+        // The Teams mixer attaches a remote video track to every offered video
+        // m-line (our own camera line, the gallery slots and the presentation
+        // line). Ignore tracks on m-lines that can never carry a remote camera,
+        // and only convert gallery frames while their slot is mapped to an
+        // active participant.
+        let allowed_camera_mids: Vec<String> = remote_camera_slots
+            .iter()
+            .map(|(mid, _)| mid.clone())
+            .collect();
+        let accept_any_video = allowed_camera_mids.is_empty();
         let manager = tokio::spawn(async move {
             let mut videos: Vec<JoinHandle<()>> = Vec::new();
             loop {
@@ -194,10 +204,28 @@ impl Session {
                                 if bridge.add_remote_track(track).is_err() { break; }
                             }
                             MediaStreamTrack::Video(track) => {
+                                let mid = incoming.mid.clone();
+                                let presentation = mid.as_deref() == Some(screen_mid.as_str());
+                                let accepted = accepts_video_track(
+                                    mid.as_deref(),
+                                    presentation,
+                                    accept_any_video,
+                                    &allowed_camera_mids,
+                                );
+                                if !accepted {
+                                    crate::live_trace::record(
+                                        "call_webrtc_video_skip",
+                                        0,
+                                        0,
+                                        mid.as_deref()
+                                            .and_then(|m| m.parse::<usize>().ok())
+                                            .unwrap_or(0),
+                                    );
+                                    continue;
+                                }
                                 videos.retain(|job| !job.is_finished());
                                 if videos.len() >= 16 { break; }
                                 let output = output.clone();
-                                let mid = incoming.mid.clone();
                                 crate::live_trace::record(
                                     "call_webrtc_video_track",
                                     0,
@@ -207,6 +235,15 @@ impl Session {
                                 videos.push(tokio::spawn(async move {
                                     let mut stream = NativeVideoStream::new(track);
                                     while let Some(frame) = stream.next().await {
+                                        let wanted = presentation
+                                            || accept_any_video
+                                            || mid.is_none()
+                                            || mid
+                                                .as_deref()
+                                                .is_some_and(|mid| output.remote_slot_active(mid));
+                                        if !wanted {
+                                            continue;
+                                        }
                                         if let Some(handle) = video_handle(frame) {
                                             if presentation {
                                                 output.publish_screen_frame(handle);
@@ -460,6 +497,18 @@ impl Drop for Session {
         self.stop.send_replace(true);
         self.manager.abort();
     }
+}
+
+fn accepts_video_track(
+    mid: Option<&str>,
+    presentation: bool,
+    accept_any: bool,
+    allowed_camera_mids: &[String],
+) -> bool {
+    mid.is_none()
+        || presentation
+        || accept_any
+        || mid.is_some_and(|mid| allowed_camera_mids.iter().any(|slot| slot == mid))
 }
 
 async fn send_frames(control: Control, source: NativeVideoSource) {
@@ -892,7 +941,8 @@ fn video_handle(
         return None;
     }
     let stride = width.checked_mul(4)?;
-    let mut pixels = vec![0u8; (stride as usize).checked_mul(height as usize)?];
+    let len = (stride as usize).checked_mul(height as usize)?;
+    let mut pixels = crate::frame_pool::acquire(len);
     buffer.to_argb(
         VideoFormatType::ABGR,
         &mut pixels,
@@ -901,13 +951,24 @@ fn video_handle(
         height as i32,
     );
     Some(iced::widget::image::Handle::from_rgba(
-        width, height, pixels,
+        width,
+        height,
+        crate::frame_pool::bytes_from_vec(pixels),
     ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn video_tracks_from_unused_m_lines_are_filtered_before_conversion() {
+        let slots = vec!["2".to_owned(), "3".to_owned()];
+        assert!(accepts_video_track(Some("2"), false, false, &slots));
+        assert!(!accepts_video_track(Some("1"), false, false, &slots));
+        assert!(accepts_video_track(Some("11"), true, false, &slots));
+        assert!(accepts_video_track(Some("1"), false, true, &slots));
+        assert!(accepts_video_track(None, false, false, &slots));
+    }
     #[test]
     fn camera_conversion_rejects_bad_sizes_and_keeps_color_planes_bounded() {
         assert!(rgba_to_i420(3, 2, &[0; 24]).is_none());

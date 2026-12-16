@@ -5061,6 +5061,7 @@ dependencies = [
  "arboard",
  "ashpd",
  "base64 0.22.1",
+ "bytes",
  "chrono",
  "dotenvy",
  "encoding_rs",
