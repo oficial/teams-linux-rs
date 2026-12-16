@@ -983,27 +983,37 @@ struct WgpuBlurPipeline {
 impl WgpuBlurPipeline {
     fn init(graph: &ModelGraph) -> Result<Self, &'static str> {
         let instance = wgpu::Instance::default();
-        let adapter = iced::futures::executor::block_on(instance.request_adapter(
-            &wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                compatible_surface: None,
-                force_fallback_adapter: false,
-            },
-        ))
-        .map_err(|_| "No GPU adapter found.")?;
-
-        let info = adapter.get_info();
-        if matches!(info.device_type, wgpu::DeviceType::Cpu) {
-            return Err("Adapter is software CPU; falling back to native CPU pipeline.");
-        }
-
-        let (device, queue) = iced::futures::executor::block_on(
-            adapter.request_device(&wgpu::DeviceDescriptor {
+        let create = |adapter: &wgpu::Adapter| {
+            iced::futures::executor::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
                 label: Some("teams-blur-gpu"),
                 ..Default::default()
-            }),
-        )
-        .map_err(|_| "Failed to create wgpu compute device.")?;
+            }))
+            .ok()
+        };
+        let fallback = || {
+            iced::futures::executor::block_on(instance.request_adapter(
+                &wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::HighPerformance,
+                    compatible_surface: None,
+                    force_fallback_adapter: false,
+                },
+            ))
+            .ok()
+        };
+        let mut chosen = None;
+        for adapter in blur_adapters(&instance).into_iter().chain(fallback()) {
+            if matches!(adapter.get_info().device_type, wgpu::DeviceType::Cpu) {
+                continue;
+            }
+            if let Some((device, queue)) = create(&adapter) {
+                chosen = Some((adapter, device, queue));
+                break;
+            }
+        }
+        let Some((adapter, device, queue)) = chosen else {
+            return Err("No GPU adapter found.");
+        };
+        let info = adapter.get_info();
 
         let align = device
             .limits()
@@ -2077,6 +2087,22 @@ impl BackgroundBlurProcessor {
     pub fn active_backend(&self) -> Option<BlurBackend> {
         self.engine.as_ref().map(ActiveEngine::backend)
     }
+}
+
+/// Prefer an integrated GPU for the small blur network so the discrete GPU
+/// stays dedicated to the main renderer and decoded video textures. Falls back
+/// to a discrete adapter; CPU adapters are rejected by the caller.
+fn blur_adapters(instance: &wgpu::Instance) -> Option<wgpu::Adapter> {
+    let mut integrated = None;
+    let mut discrete = None;
+    for adapter in instance.enumerate_adapters(wgpu::Backends::all()) {
+        match adapter.get_info().device_type {
+            wgpu::DeviceType::IntegratedGpu if integrated.is_none() => integrated = Some(adapter),
+            wgpu::DeviceType::DiscreteGpu if discrete.is_none() => discrete = Some(adapter),
+            _ => {}
+        }
+    }
+    integrated.or(discrete)
 }
 
 fn select_engine(graph: &ModelGraph, override_backend: Option<&str>) -> ActiveEngine {
