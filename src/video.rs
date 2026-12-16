@@ -6,7 +6,7 @@ use std::{
     path::Path,
     process::{Command, Stdio},
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -490,23 +490,71 @@ fn read_frames(
     cancel: Arc<AtomicBool>,
     blur: crate::background_blur::BlurControl,
 ) {
-    let mut processor = crate::background_blur::BackgroundBlurProcessor::new(blur);
+    // Drain the camera continuously so V4L2/ffmpeg never builds a backlog when
+    // blur (or GPU contention) processes slower than the source. The blur
+    // worker always takes the newest complete frame and skips stale ones; a
+    // few dropped frames are better than a multi-second camera delay.
+    let slot: Arc<(Mutex<Option<Vec<u8>>>, Condvar)> =
+        Arc::new((Mutex::new(None), Condvar::new()));
+    let finished = Arc::new(AtomicBool::new(false));
+    let worker_slot = slot.clone();
+    let worker_cancel = cancel.clone();
+    let worker_latest = latest.clone();
+    let worker_finished = finished.clone();
+    let worker = thread::Builder::new()
+        .name("teams-camera-blur".into())
+        .spawn(move || {
+            let mut processor = crate::background_blur::BackgroundBlurProcessor::new(blur);
+            loop {
+                let frame = {
+                    let (lock, ready) = &*worker_slot;
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        if let Some(frame) = guard.take() {
+                            break Some(frame);
+                        }
+                        if worker_cancel.load(Ordering::Acquire)
+                            || worker_finished.load(Ordering::Acquire)
+                        {
+                            break None;
+                        }
+                        let (next, _) = ready
+                            .wait_timeout(guard, Duration::from_millis(10))
+                            .unwrap_or_else(|e| e.into_inner());
+                        guard = next;
+                    }
+                };
+                let Some(mut pixels) = frame else {
+                    break;
+                };
+                processor.process_frame(&mut pixels);
+                let frame = Handle::from_rgba(WIDTH, HEIGHT, pixels);
+                let Ok(mut state) = worker_latest.lock() else {
+                    break;
+                };
+                if worker_cancel.load(Ordering::Acquire) {
+                    break;
+                }
+                state.frame = Some(frame); // One latest frame, never an unbounded queue.
+                state.count = state.count.saturating_add(1);
+                state.last_frame = Some(Instant::now());
+            }
+        });
+    let mut spare: Option<Vec<u8>> = None;
     while !cancel.load(Ordering::Acquire) {
-        let mut pixels = vec![0; FRAME_BYTES];
+        let mut pixels = spare.take().unwrap_or_else(|| vec![0; FRAME_BYTES]);
         if reader.read_exact(&mut pixels).is_err() {
             break;
         }
-        processor.process_frame(&mut pixels);
-        let frame = Handle::from_rgba(WIDTH, HEIGHT, pixels);
-        let Ok(mut state) = latest.lock() else {
-            break;
-        };
-        if cancel.load(Ordering::Acquire) {
-            break;
-        }
-        state.frame = Some(frame); // One latest frame, never an unbounded queue.
-        state.count = state.count.saturating_add(1);
-        state.last_frame = Some(Instant::now());
+        let (lock, ready) = &*slot;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        spare = guard.replace(pixels);
+        ready.notify_one();
+    }
+    finished.store(true, Ordering::Release);
+    slot.1.notify_all();
+    if let Ok(worker) = worker {
+        let _ = worker.join();
     }
 }
 
