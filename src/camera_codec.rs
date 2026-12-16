@@ -155,7 +155,8 @@ impl Decoder {
                         }
                     }
                 });
-                let mut frame = vec![0u8; 640 * 480 * 4];
+                const FRAME_BYTES: usize = 640 * 480 * 4;
+                let mut frame = crate::frame_pool::acquire(FRAME_BYTES);
                 let mut offset = 0;
                 while !reading.load(Ordering::Acquire) {
                     match stdout.read(&mut frame[offset..]) {
@@ -163,8 +164,16 @@ impl Decoder {
                         Ok(n) => {
                             offset += n;
                             if offset == frame.len() {
+                                let complete = std::mem::replace(
+                                    &mut frame,
+                                    crate::frame_pool::acquire(FRAME_BYTES),
+                                );
                                 *output.lock().unwrap_or_else(|e| e.into_inner()) = Some(
-                                    iced::widget::image::Handle::from_rgba(640, 480, frame.clone()),
+                                    iced::widget::image::Handle::from_rgba(
+                                        640,
+                                        480,
+                                        crate::frame_pool::bytes_from_vec(complete),
+                                    ),
                                 );
                                 offset = 0;
                             }
@@ -178,6 +187,7 @@ impl Decoder {
                         Err(_) => break,
                     }
                 }
+                crate::frame_pool::recycle(frame);
                 reading.store(true, Ordering::Release);
                 drop(process);
                 let _ = writer.join();

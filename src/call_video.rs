@@ -236,6 +236,13 @@ impl Control {
             None => { slots.remove(mid); }
         }
     }
+    pub(crate) fn remote_slot_active(&self, mid: &str) -> bool {
+        self.0
+            .remote_slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(mid)
+    }
     pub fn snapshot_remote_frames(&self) -> HashMap<String, iced::widget::image::Handle> {
         let slots = self.0.remote_slots.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if slots.is_empty() {

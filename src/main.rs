@@ -15,6 +15,7 @@ mod calendar_ui;
 mod calendar_transport;
 mod meeting;
 mod modal_gate;
+mod frame_pool;
 mod video;
 mod camera_codec;
 mod call_video;
@@ -193,6 +194,14 @@ fn reading_preferences(demo_mode: bool) -> Preferences {
 }
 
 fn main() -> iced::Result {
+    // Keep multi-megabyte video buffers out of per-thread malloc arenas.
+    // Explicit thresholds also disable glibc's dynamic threshold growth.
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 128 * 1024);
+        libc::mallopt(libc::M_TRIM_THRESHOLD, 128 * 1024);
+        libc::mallopt(libc::M_ARENA_MAX, 4);
+    }
     if std::env::args().any(|arg| arg == "--trace-performance") {
         if let Err(error) = live_trace::enable() { eprintln!("Cannot enable performance trace: {error}"); }
     }

@@ -528,7 +528,11 @@ fn read_frames(
                     break;
                 };
                 processor.process_frame(&mut pixels);
-                let frame = Handle::from_rgba(WIDTH, HEIGHT, pixels);
+                let frame = Handle::from_rgba(
+                    WIDTH,
+                    HEIGHT,
+                    crate::frame_pool::bytes_from_vec(pixels),
+                );
                 let Ok(mut state) = worker_latest.lock() else {
                     break;
                 };
@@ -542,8 +546,11 @@ fn read_frames(
         });
     let mut spare: Option<Vec<u8>> = None;
     while !cancel.load(Ordering::Acquire) {
-        let mut pixels = spare.take().unwrap_or_else(|| vec![0; FRAME_BYTES]);
+        let mut pixels = spare
+            .take()
+            .unwrap_or_else(|| crate::frame_pool::acquire(FRAME_BYTES));
         if reader.read_exact(&mut pixels).is_err() {
+            crate::frame_pool::recycle(pixels);
             break;
         }
         let (lock, ready) = &*slot;
@@ -555,6 +562,12 @@ fn read_frames(
     slot.1.notify_all();
     if let Ok(worker) = worker {
         let _ = worker.join();
+    }
+    if let Some(pixels) = spare {
+        crate::frame_pool::recycle(pixels);
+    }
+    if let Some(stale) = slot.0.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        crate::frame_pool::recycle(stale);
     }
 }
 

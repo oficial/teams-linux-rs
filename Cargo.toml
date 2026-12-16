@@ -11,6 +11,7 @@ libwebrtc-test-support = ["libwebrtc-av", "teams-av/test-support"]
 
 [dependencies]
 base64 = "0.22.1"
+bytes = "1.12.1"
 arboard = { version = "3.6", default-features = false, features = ["image-data", "wayland-data-control"] }
 chrono = "0.4"
 futures = { version = "0.3", default-features = false, features = ["std"] }
