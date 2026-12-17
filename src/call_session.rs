@@ -12,7 +12,10 @@ use crate::call_lifecycle::CallKey;
 use reqwest::header::{HeaderMap, HeaderValue};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{
+    sync::{Arc, atomic::{AtomicU64, Ordering}},
+    time::Duration,
+};
 use url::Url;
 
 const MAX_UPDATE_BYTES: usize = 64 * 1024;
@@ -949,6 +952,7 @@ impl LocalParticipant {
 #[derive(Clone)]
 pub struct CallTransport {
     client: reqwest::Client,
+    generation: Arc<AtomicU64>,
     headers: HeaderMap,
     origin: ServiceOrigin,
     correlation_id: String,
@@ -978,6 +982,17 @@ fn credential_headers(kind: CallingTokenType, token: &str) -> Result<HeaderMap, 
     Ok(headers)
 }
 
+fn build_transport_client() -> Result<reqwest::Client, SessionError> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(20))
+        .pool_idle_timeout(Duration::from_secs(30))
+        .tcp_keepalive(Duration::from_secs(15))
+        .build()
+        .map_err(|_| SessionError::Transport)
+}
+
 impl CallTransport {
     /// The join adapter must supply the service-negotiated token. This does not
     /// choose a credential, substitute Graph, or renew authentication.
@@ -993,18 +1008,23 @@ impl CallTransport {
     }
 
     fn with_headers(origin: ServiceOrigin, headers: HeaderMap) -> Result<Self, SessionError> {
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(8))
-            .timeout(Duration::from_secs(20))
-            .build()
-            .map_err(|_| SessionError::Transport)?;
         Ok(Self {
-            client,
+            client: build_transport_client()?,
+            generation: Arc::new(AtomicU64::new(ost::netchange::generation())),
             headers,
             origin,
             correlation_id: crate::call_context::native_id(),
         })
+    }
+
+    fn http_client(&self) -> reqwest::Client {
+        let current = ost::netchange::generation();
+        if self.generation.load(Ordering::Acquire) == current {
+            return self.client.clone();
+        }
+        // The network changed after this transport was created. Build a fresh
+        // pool for signaling instead of reusing sockets bound to the old link.
+        build_transport_client().unwrap_or_else(|_| self.client.clone())
     }
 
     #[cfg(test)]
@@ -1069,8 +1089,8 @@ impl CallTransport {
         if bytes.len() > 1024 * 1024 {
             return Err(ControlError::TooLarge);
         }
-        let mut response = self
-            .client
+        let client = self.http_client();
+        let mut response = client
             .request(method, target)
             .headers(self.headers.clone())
             .header("content-type", "application/json")
@@ -1131,6 +1151,7 @@ impl CallTransport {
         };
         Ok(Self {
             client: self.client.clone(),
+            generation: self.generation.clone(),
             headers: self.headers.clone(),
             origin,
             correlation_id: self.correlation_id.clone(),
@@ -1165,8 +1186,8 @@ impl CallTransport {
             }
         });
         let message_id = crate::call_context::native_id();
-        let request = self
-            .client
+        let client = self.http_client();
+        let request = client
             .post(link)
             .headers(self.headers.clone())
             .header("x-microsoft-skype-chain-id", &self.correlation_id)

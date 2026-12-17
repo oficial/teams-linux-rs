@@ -1365,24 +1365,38 @@ pub fn leave_group_chat(
     ))
 }
 
-fn agent() -> &'static Agent {
-    static AGENT: OnceLock<Agent> = OnceLock::new();
-    AGENT.get_or_init(|| {
-        Agent::config_builder()
-            .http_status_as_error(false)
-            .timeout_global(Some(Duration::from_secs(30)))
-            .build()
-            .new_agent()
-    })
+fn build_agent() -> Agent {
+    Agent::config_builder()
+        .http_status_as_error(false)
+        .max_idle_age(Duration::from_secs(20))
+        .timeout_connect(Some(Duration::from_secs(5)))
+        .timeout_global(Some(Duration::from_secs(30)))
+        .build()
+        .new_agent()
+}
+
+fn agent() -> Agent {
+    static AGENT: OnceLock<std::sync::Mutex<Option<(u64, Agent)>>> = OnceLock::new();
+    crate::network::cached(&AGENT, build_agent)
 }
 
 fn request_json<T: DeserializeOwned>(session: &TeamsSession, url: &str) -> Result<T, String> {
     let token = session.access_token()?;
-    let mut response = agent()
-        .get(url)
-        .header("Authorization", &format!("Bearer {token}"))
-        .call()
-        .map_err(|_| "Não foi possível consultar o Microsoft Graph.".to_owned())?;
+    let send = |client: &Agent| {
+        client
+            .get(url)
+            .header("Authorization", &format!("Bearer {token}"))
+            .call()
+    };
+    let mut response = match send(&agent()) {
+        Ok(response) => response,
+        Err(_) => {
+            // Retry an idempotent Graph GET once on a brand-new pool.
+            crate::network::refresh();
+            send(&build_agent())
+                .map_err(|_| "Não foi possível consultar o Microsoft Graph.".to_owned())?
+        }
+    };
     let status = response.status();
     let value: Value = response
         .body_mut()

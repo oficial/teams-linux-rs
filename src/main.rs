@@ -61,6 +61,7 @@ mod desktop_presence;
 mod file_upload;
 mod graph;
 mod hidden_chats;
+mod network;
 mod images;
 mod live_trace;
 mod message_body;

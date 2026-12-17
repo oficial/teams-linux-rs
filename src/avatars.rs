@@ -467,13 +467,19 @@ fn retry_after(delay: Duration, error: impl Into<String>) -> FetchResult {
 }
 
 fn new_image_agent() -> ureq::Agent {
-    ureq::Agent::config_builder().http_status_as_error(false).max_redirects(0)
-        .timeout_global(Some(Duration::from_secs(12))).build().new_agent()
+    ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .max_idle_age(Duration::from_secs(20))
+        .timeout_connect(Some(Duration::from_secs(5)))
+        .timeout_global(Some(Duration::from_secs(12)))
+        .build()
+        .new_agent()
 }
 
-fn agent() -> &'static ureq::Agent {
-    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    AGENT.get_or_init(new_image_agent)
+fn agent() -> ureq::Agent {
+    static AGENT: OnceLock<std::sync::Mutex<Option<(u64, ureq::Agent)>>> = OnceLock::new();
+    crate::network::cached(&AGENT, new_image_agent)
 }
 
 fn fetch_photo(root: &str, token: &str, user_id: &str) -> FetchResult {
@@ -483,7 +489,8 @@ fn fetch_photo(root: &str, token: &str, user_id: &str) -> FetchResult {
     let Ok(url) = url::Url::parse(&format!(
         "{}/users/{user_id}/photo/$value", root.trim_end_matches('/'),
     )) else { return retry_after(Duration::from_secs(120), "O endereço da foto é inválido."); };
-    fetch_image_request(agent(), url, &[("Authorization", format!("Bearer {token}"))], "Graph")
+    let agent = agent();
+    fetch_image_request(&agent, url, &[("Authorization", format!("Bearer {token}"))], "Graph")
 }
 
 fn fetch_native_photo(url: &str, credentials: &crate::auth::ProfileImageCredentials) -> FetchResult {
@@ -494,7 +501,8 @@ fn fetch_native_photo(url: &str, credentials: &crate::auth::ProfileImageCredenti
     if let Err(error) = images.ensure_cookie(credentials) {
         return retry_after(Duration::from_secs(120), error);
     }
-    let first = fetch_image_request(&images.agent, url.clone(), &[], "Teams");
+    let image_agent = images.agent();
+    let first = fetch_image_request(&image_agent, url.clone(), &[], "Teams");
     if photo_permission_rejected(&first) {
         if let Ok(root) = url::Url::parse(&credentials.root) {
             let prefix = format!("{}/", root.path().trim_end_matches('/'));
@@ -754,7 +762,8 @@ mod tests {
             write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: image/png\r\nConnection: close\r\n\r\n", png.len()).unwrap();
             socket.write_all(&png).unwrap();
         });
-        assert!(matches!(fetch_image_request(agent(), url, &[], "Aplicativo"), FetchResult::Ready(Asset::Photo(Some(_)))));
+        let agent = agent();
+        assert!(matches!(fetch_image_request(&agent, url, &[], "Aplicativo"), FetchResult::Ready(Asset::Photo(Some(_)))));
         server.join().unwrap();
     }
 
@@ -1182,35 +1191,56 @@ fn compose_photos(photos: &[&Handle]) -> Option<Handle> {
 #[derive(Default)]
 struct CookieState {
     scope: String,
+    generation: u64,
     fresh_until: Option<Instant>,
     retry_at: Option<Instant>,
+}
+
+struct ProfileAgent {
+    generation: u64,
+    agent: ureq::Agent,
 }
 
 /// A separate cookie jar and connection pool per TeamsSession. Cookie parsing,
 /// expiry, Domain, Path, HttpOnly and Secure rules belong to ureq's cookie store.
 /// The cookie setup mutex never holds the session's token lock across I/O.
 pub(crate) struct ProfileImages {
-    agent: ureq::Agent,
+    agent: std::sync::Mutex<ProfileAgent>,
     state: std::sync::Mutex<CookieState>,
 }
 
 impl Default for ProfileImages {
     fn default() -> Self {
         Self {
-            agent: ureq::Agent::config_builder().http_status_as_error(false)
-                .max_redirects(0).timeout_global(Some(Duration::from_secs(12)))
-                .build().new_agent(),
+            agent: std::sync::Mutex::new(ProfileAgent {
+                generation: u64::MAX,
+                agent: new_image_agent(),
+            }),
             state: std::sync::Mutex::new(CookieState::default()),
         }
     }
 }
 
 impl ProfileImages {
+    fn agent(&self) -> ureq::Agent {
+        let generation = crate::network::generation();
+        let mut slot = self.agent.lock().unwrap_or_else(|error| error.into_inner());
+        if slot.generation != generation {
+            // New pool and cookie jar after a network switch; ensure_cookie
+            // re-authenticates because the generation changed too.
+            *slot = ProfileAgent {
+                generation,
+                agent: new_image_agent(),
+            };
+        }
+        slot.agent.clone()
+    }
+
     fn reject_unauthorized(&self) {
         if let Ok(mut state) = self.state.lock() {
             state.fresh_until = None;
             state.retry_at = Some(Instant::now() + Duration::from_secs(120));
-            self.agent.cookie_jar_lock().clear();
+            self.agent().cookie_jar_lock().clear();
             crate::live_trace::record("avatar_image_auth_backoff", 0, 120, 0);
         }
     }
@@ -1218,13 +1248,17 @@ impl ProfileImages {
     fn ensure_cookie(&self, credentials: &crate::auth::ProfileImageCredentials) -> Result<(), String> {
         let mut state = self.state.lock().map_err(|_| "Não foi possível abrir a sessão das fotos.")?;
         let now = Instant::now();
+        let generation = crate::network::generation();
+        let agent = self.agent();
         let scope = format!("{}|{}|{}", credentials.root, credentials.cookie_root, credentials.owner);
-        if state.scope != scope {
-            self.agent.cookie_jar_lock().clear();
-            *state = CookieState { scope, ..CookieState::default() };
+        if state.scope != scope || state.generation != generation {
+            if state.scope == scope {
+                agent.cookie_jar_lock().clear();
+            }
+            *state = CookieState { scope, generation, ..CookieState::default() };
         }
         if state.fresh_until.is_some_and(|until| until > now)
-            && self.agent.cookie_jar_lock().iter().next().is_some()
+            && agent.cookie_jar_lock().iter().next().is_some()
         { return Ok(()); }
         if state.retry_at.is_some_and(|until| until > now) {
             return Err("O serviço de imagens do Teams está temporariamente indisponível.".into());
@@ -1236,7 +1270,7 @@ impl ProfileImages {
         // The original supports account/unscoped endpoints and an AAD-only
         // people-auth variant. Try these bounded alternatives only on auth/404.
         for (endpoint, include_skype) in [(&modern, true), (&legacy, true), (&modern, false), (&legacy, false)] {
-            let mut request = self.agent.post(endpoint)
+            let mut request = agent.post(endpoint)
                 .header("Authorization", &format!("Bearer {}", credentials.aad))
                 .header("x-ms-client-caller", "imageAuthCookieSetupEM")
                 .header("x-ms-client-type", "desktop")
@@ -1244,11 +1278,11 @@ impl ProfileImages {
                 .header("Referer", "https://teams.microsoft.com/v2/");
             if include_skype { request = request.header("X-Skypetoken", &credentials.skype); }
             let response = request.send_empty();
-            if let Ok(reply) = &response { crate::live_trace::record("avatar_cookie_http", 0, usize::from(reply.status().as_u16()), self.agent.cookie_jar_lock().iter().count()); }
+            if let Ok(reply) = &response { crate::live_trace::record("avatar_cookie_http", 0, usize::from(reply.status().as_u16()), agent.cookie_jar_lock().iter().count()); }
             match response {
                 Ok(response) if matches!(response.status().as_u16(), 200 | 204) => {
                     accepted = response.headers().get("Set-Cookie").is_some()
-                        && self.agent.cookie_jar_lock().iter().next().is_some();
+                        && agent.cookie_jar_lock().iter().next().is_some();
                     if accepted { break; }
                 }
                 Ok(response) if matches!(response.status().as_u16(), 401 | 403 | 404) => continue,
