@@ -325,7 +325,7 @@ fn dialog_input(theme: &Theme, status: text_input::Status) -> text_input::Style 
         icon: tone(theme, Tone::Secondary),
         placeholder: tone(theme, Tone::Muted),
         value: tone(theme, Tone::Text),
-        selection: tone(theme, Tone::SelectedHover),
+        selection: tone(theme, Tone::TextSelection),
     }
 }
 
