@@ -88,12 +88,19 @@ pub fn shared_http() -> reqwest::Client {
 }
 
 /// Connect deadline for every request on the shared client (§77).
-pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Default whole-request deadline for API calls (§77). Uploads and
 /// content downloads opt out ([`TeamsClient::graph_get_download`],
 /// `graph_put_bytes`, `drive_session_put`); media gets
 /// [`MEDIA_TIMEOUT`].
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Deadline for startup chat-directory reads. The rest of the app keeps
+/// the longer default, but a stalled directory fetch must not hold the
+/// first paint hostage.
+pub const STARTUP_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// Shorter deadline for the legacy chat-directory fallbacks, which only run
+/// after the native chat service has already failed.
+pub const STARTUP_FALLBACK_TIMEOUT: Duration = Duration::from_secs(5);
 /// Inline media (images, GIFs) deadline (§77).
 pub const MEDIA_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -277,6 +284,55 @@ impl TeamsClient {
         Ok(token.token)
     }
 
+    /// Send an idempotent GET once, retrying on transport failures or a
+    /// server-side 5xx. 401/403/404 are final and never retried.
+    async fn send_get_attempts(
+        request: reqwest::RequestBuilder,
+        url: &str,
+        timeout: Option<Duration>,
+        retry: bool,
+    ) -> Result<reqwest::Response> {
+        let retry = retry.then(|| request.try_clone()).flatten();
+        match request.send_observed("GET", url, timeout).await {
+            Ok(response) if response.status().is_server_error() => {
+                if let Some(retry) = retry {
+                    tracing::debug!(
+                        "GET {} returned {}; retrying once on a fresh request",
+                        url,
+                        response.status()
+                    );
+                    drop(response);
+                    retry
+                        .send_observed("GET", url, timeout)
+                        .await
+                        .with_context(|| format!("GET {} failed after retry", url))
+                } else {
+                    Ok(response)
+                }
+            }
+            Ok(response) => Ok(response),
+            Err(error) => {
+                if let Some(retry) = retry {
+                    tracing::debug!("GET {} failed ({}); retrying once", url, error);
+                    retry
+                        .send_observed("GET", url, timeout)
+                        .await
+                        .with_context(|| format!("GET {} failed after retry", url))
+                } else {
+                    Err(error).with_context(|| format!("GET {} failed", url))
+                }
+            }
+        }
+    }
+
+    async fn send_get_retry(
+        request: reqwest::RequestBuilder,
+        url: &str,
+        timeout: Option<Duration>,
+    ) -> Result<reqwest::Response> {
+        Self::send_get_attempts(request, url, timeout, true).await
+    }
+
     /// GET request to Microsoft Graph API (bearer auth with Graph token).
     pub async fn graph_get(&self, path: &str) -> Result<reqwest::Response> {
         check_graph_allowed("GET", path)?;
@@ -284,11 +340,8 @@ impl TeamsClient {
         let url = format!("{}{}", self.graph_base(), path);
         tracing::debug!("Graph GET {}", url);
 
-        let resp = self
-            .http
-            .get(&url)
-            .bearer_auth(&token)
-            .send_observed("GET", &url, self.timeout)
+        let request = self.http.get(&url).bearer_auth(&token);
+        let resp = Self::send_get_retry(request, &url, self.timeout)
             .await
             .with_context(|| format!("Graph GET {} failed", url))?;
 
@@ -304,12 +357,12 @@ impl TeamsClient {
         let url = format!("{}{}", self.graph_base(), path);
         tracing::debug!("Graph GET {}", url);
 
-        let resp = self
+        let request = self
             .http
             .get(&url)
             .bearer_auth(&token)
-            .header("ConsistencyLevel", "eventual")
-            .send_observed("GET", &url, self.timeout)
+            .header("ConsistencyLevel", "eventual");
+        let resp = Self::send_get_retry(request, &url, self.timeout)
             .await
             .with_context(|| format!("Graph GET {} failed", url))?;
 
@@ -323,11 +376,8 @@ impl TeamsClient {
         let token = self.graph_token()?;
         tracing::debug!("Graph GET {}", url);
 
-        let resp = self
-            .http
-            .get(url)
-            .bearer_auth(&token)
-            .send_observed("GET", url, self.timeout)
+        let request = self.http.get(url).bearer_auth(&token);
+        let resp = Self::send_get_retry(request, url, self.timeout)
             .await
             .with_context(|| format!("Graph GET {} failed", url))?;
 
@@ -625,15 +675,24 @@ impl TeamsClient {
 
     /// GET using `Authorization: Bearer {skype_token}` with client version header (CSA/AFD endpoint).
     pub async fn csa_get(&self, url: &str) -> Result<reqwest::Response> {
+        self.csa_get_with_timeout(url, self.timeout, true).await
+    }
+
+    pub(crate) async fn csa_get_with_timeout(
+        &self,
+        url: &str,
+        timeout: Option<Duration>,
+        retry: bool,
+    ) -> Result<reqwest::Response> {
         let token = self.skype_token()?;
         tracing::debug!("CSA GET {}", url);
 
-        let resp = self
+        let request = self
             .http
             .get(url)
             .bearer_auth(&token)
-            .header("x-ms-client-version", "1416/1.0.0.2024050301")
-            .send_observed("GET", url, self.timeout)
+            .header("x-ms-client-version", "1416/1.0.0.2024050301");
+        let resp = Self::send_get_attempts(request, url, timeout, retry)
             .await
             .with_context(|| format!("CSA GET {} failed", url))?;
 
@@ -642,14 +701,23 @@ impl TeamsClient {
 
     /// GET using `Authentication: skypetoken=...` header (native chat API).
     pub async fn chat_get(&self, url: &str) -> Result<reqwest::Response> {
+        self.chat_get_with_timeout(url, self.timeout, true).await
+    }
+
+    pub(crate) async fn chat_get_with_timeout(
+        &self,
+        url: &str,
+        timeout: Option<Duration>,
+        retry: bool,
+    ) -> Result<reqwest::Response> {
         let token = self.skype_token()?;
         tracing::debug!("Chat GET {}", url);
 
-        let resp = self
+        let request = self
             .http
             .get(url)
-            .header("Authentication", format!("skypetoken={}", token))
-            .send_observed("GET", url, self.timeout)
+            .header("Authentication", format!("skypetoken={}", token));
+        let resp = Self::send_get_attempts(request, url, timeout, retry)
             .await
             .with_context(|| format!("Chat GET {} failed", url))?;
 

@@ -46,6 +46,7 @@ mod call_turn_io;
 pub mod call_turn;
 pub mod call_relay;
 mod chat_state;
+mod chat_cache;
 #[cfg(test)]
 mod chat_render_tests;
 mod chat_sidebar;
@@ -204,6 +205,7 @@ fn main() -> iced::Result {
     }
     if std::env::args().any(|arg| arg == "--trace-performance") {
         if let Err(error) = live_trace::enable() { eprintln!("Cannot enable performance trace: {error}"); }
+        ost::api::client::set_request_observer(live_trace::observe_http);
     }
     if std::env::args().any(|arg| arg == "--perf-demo") {
         assert!(std::env::args().any(|arg| arg == "--demo"), "UI performance benchmarks require --demo");
@@ -1186,6 +1188,7 @@ enum AppMessage {
     BrowserAuthenticationComplete(Result<auth::BrowserSignInOutcome, String>),
     AuthenticationComplete(Result<TeamsSession, String>),
     ChatsLoaded(Result<LoadedChats, String>),
+    ChatCacheSaved(Result<(), String>),
     TeamsLoaded(Result<(TeamsSession, Vec<TeamSummary>), String>),
     SelectTeam(String),
     ChannelsLoaded(String, Result<(TeamsSession, Vec<ChannelSummary>), String>),
@@ -2891,6 +2894,9 @@ struct TeamsApp {
     user_email: String,
     company_name: String,
     chats: Vec<ChatSummary>,
+    /// Account whose rows are currently painted from the local cache.
+    cached_chats_account: Option<String>,
+    chat_cache_saved_at: Option<Instant>,
     chat_list_filter: ChatListFilter,
     chat_list_search: Option<String>,
     chat_organization: chat_sidebar::Organization,
@@ -5821,6 +5827,12 @@ impl TeamsApp {
 
     fn boot() -> (Self, Task<AppMessage>) {
         let mut state = Self::new();
+        if !state.demo_mode
+            && let Some(cached) = chat_cache::Store::for_profile(&state.client_id)
+                .and_then(|store| store.load())
+        {
+            state.apply_cached_chat_directory(cached);
+        }
         let task = if !state.demo_mode && !state.client_id.is_empty() {
             state.restoring_session = true;
             state.startup_loading = true;
@@ -6824,6 +6836,8 @@ impl TeamsApp {
             user_email: String::new(),
             company_name: String::new(),
             chats: Vec::new(),
+            cached_chats_account: None,
+            chat_cache_saved_at: None,
             chat_list_filter: ChatListFilter::Recent,
             chat_list_search: None,
             chat_organization: Default::default(),
@@ -8132,6 +8146,93 @@ impl TeamsApp {
             && !self.loading_messages
             && (self.drafts_loaded || self.session.is_none() || !self.status.is_empty())
         { self.startup_loading = false; }
+    }
+
+    fn apply_cached_chat_directory(&mut self, cached: chat_cache::CachedDirectory) {
+        let account_id = cached.account_id.trim().to_owned();
+        if account_id.is_empty() {
+            return;
+        }
+        let user_name = cached.user_name.clone();
+        let user_email = cached.user_email.clone();
+        let company_name = cached.company_name.clone();
+        let chats = cached.into_chats();
+        if chats.is_empty() {
+            return;
+        }
+        self.user_id = account_id.clone();
+        self.user_name = user_name;
+        self.user_email = user_email;
+        self.company_name = company_name;
+        self.chats = graph::reconcile_chat_directory(&[], chats, None);
+        self.cached_chats_account = Some(account_id);
+        self.read_frontiers.clear();
+        for chat in &self.chats {
+            if let Some(frontier) = &chat.read_frontier {
+                self.read_frontiers
+                    .entry(chat.id.clone())
+                    .or_insert_with(|| frontier.clone());
+            }
+        }
+        self.selected_chat = self
+            .preferences
+            .last_selected_chat
+            .as_deref()
+            .and_then(|saved| {
+                self.chats
+                    .iter()
+                    .find(|chat| chat.id == saved && chat.hidden != Some(true))
+            })
+            .or_else(|| self.chats.iter().find(|chat| chat.hidden != Some(true)))
+            .map(|chat| chat.id.clone());
+        let selected_unread = self.selected_chat.as_ref().is_some_and(|selected| {
+            self.chats
+                .iter()
+                .any(|chat| &chat.id == selected && chat.unread == Some(true))
+        });
+        self.startup_read_hold =
+            if selected_unread { self.selected_chat.clone() } else { None };
+        self.chat_render_revision = self.chat_render_revision.wrapping_add(1);
+        self.chat_list_revision = self.chat_list_revision.wrapping_add(1);
+    }
+
+    fn chat_cache_snapshot(&self) -> Option<chat_cache::CachedDirectory> {
+        if self.demo_mode || self.user_id.trim().is_empty() || self.chats.is_empty() {
+            return None;
+        }
+        Some(chat_cache::CachedDirectory::new(
+            &self.user_id,
+            &self.user_name,
+            &self.user_email,
+            &self.company_name,
+            &self.chats,
+        ))
+    }
+
+    fn chat_cache_save_task(&mut self) -> Task<AppMessage> {
+        let Some(directory) = self.chat_cache_snapshot() else {
+            return Task::none();
+        };
+        let profile = self.client_id.clone();
+        self.chat_cache_saved_at = Some(Instant::now());
+        Task::perform(
+            background::run(move || {
+                let store = chat_cache::Store::for_profile(&profile)
+                    .ok_or_else(|| "O perfil da conta não está disponível.".to_owned())?;
+                store.save(&directory)
+            }),
+            AppMessage::ChatCacheSaved,
+        )
+    }
+
+    fn chat_cache_save_if_due(&mut self) -> Task<AppMessage> {
+        if self
+            .chat_cache_saved_at
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(60))
+        {
+            return Task::none();
+        }
+        self.chat_cache_save_task()
     }
 
     fn startup_view(&self) -> Element<'_, AppMessage> {
@@ -19806,9 +19907,12 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                             }
                         }
                     }
+                    let cache_task = state.chat_cache_save_if_due();
                     if !post_refresh_tasks.is_empty() {
+                        post_refresh_tasks.push(cache_task);
                         return Task::batch(post_refresh_tasks);
                     }
+                    return cache_task;
                 }
                 Err(_) => {
                     state.sync_failures = state.sync_failures.saturating_add(1);
@@ -24959,12 +25063,28 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             state.device_code = None;
             state.status = tr("Sign-in authorized. Loading your chats…").to_owned();
             let (hint_id, hint_name) = session.account_hint();
+            if let Some(cached_account) = state.cached_chats_account.clone()
+                && !hint_id.is_empty()
+                && !cached_account.eq_ignore_ascii_case(&hint_id)
+            {
+                state.chats.clear();
+                state.selected_chat = None;
+                state.startup_read_hold = None;
+                state.read_frontiers.clear();
+                state.cached_chats_account = None;
+                state.chat_render_revision = state.chat_render_revision.wrapping_add(1);
+                state.chat_list_revision = state.chat_list_revision.wrapping_add(1);
+            }
             state.session = Some(session.clone());
             if !hint_id.is_empty() {
                 state.user_id = hint_id;
             }
+            let keep_cached_name = state.cached_chats_account.is_some()
+                && !state.user_name.trim().is_empty();
             state.user_name = if !hint_name.trim().is_empty() {
                 hint_name
+            } else if keep_cached_name {
+                state.user_name.clone()
             } else {
                 "Conta autenticada".to_owned()
             };
@@ -24997,6 +25117,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             state.company_name = loaded.company_name;
             state.chats = graph::reconcile_chat_directory(&[], loaded.chats, None);
             sync_active_calls_from_chats(state);
+            state.cached_chats_account = Some(state.user_id.clone());
             for chat in &state.chats {
                 if let Some(frontier) = &chat.read_frontier {
                     state
@@ -25030,17 +25151,18 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             let drafts_task = Task::batch([state.load_drafts(),state.load_chat_organization()]);
             let activity_task = load_activity_feed_task(state, false);
             let call_history_task = load_call_history_task(state, false);
+            let cache_task = state.chat_cache_save_task();
             state.chat_messages_loaded_for = None;
 
             if state.section == Section::Teams && !state.teams_loaded {
                 if let Some(session) = state.session.clone() {
                     state.loading_teams = true;
-                    return Task::batch([drafts_task, presence_task, activity_task, call_history_task, load_teams_task(session)]);
+                    return Task::batch([drafts_task, presence_task, activity_task, call_history_task, cache_task, load_teams_task(session)]);
                 }
             }
 
             if state.section != Section::Chats {
-                return Task::batch([drafts_task, presence_task, activity_task, call_history_task]);
+                return Task::batch([drafts_task, presence_task, activity_task, call_history_task, cache_task]);
             }
 
             if let Some(chat_id) = state.selected_chat.clone() {
@@ -25056,16 +25178,23 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                     presence_task,
                     activity_task,
                     call_history_task,
+                    cache_task,
                     load_chat_messages_task(state, session, chat_id, user_id),
                     pinned_task,
                 ])
             } else {
-                Task::batch([drafts_task, presence_task, activity_task, call_history_task])
+                Task::batch([drafts_task, presence_task, activity_task, call_history_task, cache_task])
             }
         }
         AppMessage::ChatsLoaded(Err(error)) => {
             state.loading_chats = false;
             state.status = error;
+            Task::none()
+        }
+        AppMessage::ChatCacheSaved(result) => {
+            if let Err(error) = result {
+                eprintln!("Chat cache: {error}");
+            }
             Task::none()
         }
         AppMessage::TeamsLoaded(Ok((session, teams))) => {
@@ -26989,6 +27118,8 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             state.user_email.clear();
             state.company_name.clear();
             state.chats.clear();
+            state.cached_chats_account = None;
+            state.chat_cache_saved_at = None;
             state.selected_chat = None;
             state.messages.clear();
             state.chat_messages_loaded_for = None;
@@ -27039,14 +27170,26 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             state.history_before = None;
             state.sync_failures = 0;
             state.status.clear();
+            let profile = state.client_id.clone();
+            let clear_chat_cache = Task::perform(
+                background::run(move || {
+                    let store = chat_cache::Store::for_profile(&profile)
+                        .ok_or_else(|| "O perfil da conta não está disponível.".to_owned())?;
+                    store.clear()
+                }),
+                AppMessage::ChatCacheSaved,
+            );
             if let Some(session) = session {
                 state.signing_in = true;
-                Task::perform(
-                    async move { auth::forget_session(session) },
-                    AppMessage::SessionForgotten,
-                )
+                Task::batch([
+                    Task::perform(
+                        async move { auth::forget_session(session) },
+                        AppMessage::SessionForgotten,
+                    ),
+                    clear_chat_cache,
+                ])
             } else {
-                Task::none()
+                clear_chat_cache
             }
         }
     }
@@ -30039,10 +30182,13 @@ fn shared_file_rows(messages: &[GraphMessage]) -> Vec<SharedFileRow> {
 fn view_impl(state: &TeamsApp) -> Element<'_, AppMessage> {
     let content = responsive(
         move |size| {
-            if state.startup_loading {
+            if state.startup_loading && state.chats.is_empty() {
                 return window_chrome::signed_out(state.startup_view(), state.main_window);
             }
-            if state.session.is_none() && !state.demo_mode {
+            if state.session.is_none()
+                && !state.demo_mode
+                && !(state.startup_loading && !state.chats.is_empty())
+            {
                 let body = if state.settings_open {
                     settings::view(state, size.width)
                 } else {
@@ -31126,6 +31272,48 @@ mod tests {
         );
         drop(update(&mut state, AppMessage::DraftChanged("oi".into())));
         assert!(state.read_frontiers.contains_key(&chat_id));
+    }
+
+    #[test]
+    fn cached_chat_directory_paints_sidebar_and_restores_selection_before_auth() {
+        let mut state = TeamsApp::from_client_id("profile".into());
+        state.preferences.last_selected_chat = Some("chat-b".into());
+        let cached = chat_cache::CachedDirectory::new(
+            "owner-1",
+            "Me",
+            "me@example.invalid",
+            "Contoso",
+            &[
+                ChatSummary {
+                    id: "chat-a".into(),
+                    title: "Projeto A".into(),
+                    last_message_time: Some("2026-11-03T10:00:00Z".into()),
+                    unread: Some(false),
+                    ..Default::default()
+                },
+                ChatSummary {
+                    id: "chat-b".into(),
+                    title: "Projeto B".into(),
+                    last_message_time: Some("2026-11-03T10:01:00Z".into()),
+                    unread: Some(true),
+                    read_frontier: Some("m-old".into()),
+                    ..Default::default()
+                },
+            ],
+        );
+        state.apply_cached_chat_directory(cached);
+        assert_eq!(state.user_id, "owner-1");
+        assert_eq!(state.user_name, "Me");
+        assert_eq!(state.company_name, "Contoso");
+        assert_eq!(state.chats.len(), 2);
+        assert_eq!(state.selected_chat.as_deref(), Some("chat-b"));
+        assert_eq!(state.startup_read_hold.as_deref(), Some("chat-b"));
+        assert_eq!(
+            state.read_frontiers.get("chat-b").map(String::as_str),
+            Some("m-old")
+        );
+        assert!(state.chats.iter().all(|chat| chat.preview.is_empty()));
+        assert!(state.chat_cache_snapshot().is_some());
     }
 
     #[test]

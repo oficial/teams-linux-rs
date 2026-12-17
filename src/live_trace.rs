@@ -84,6 +84,38 @@ pub fn enable() -> std::io::Result<()> {
     Ok(())
 }
 
+pub fn observe_http(_method: &str, url: &str, status: u16, elapsed_ms: u64) {
+    if !enabled() {
+        return;
+    }
+    let host = url
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(url)
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let phase = if host == "graph.microsoft.com" {
+        "http_graph"
+    } else if host == "teams.microsoft.com" {
+        "http_teams"
+    } else if host == "chatsvcagg.teams.microsoft.com" {
+        "http_chatsvcagg"
+    } else if host.ends_with(".msg.teams.microsoft.com") || host == "msg.teams.microsoft.com" {
+        "http_msg"
+    } else if host.ends_with(".msg.skype.com") || host.ends_with(".skype.com") {
+        "http_skype"
+    } else if host.ends_with(".office.net") || host.ends_with(".office.com") || host.ends_with(".microsoftonline.com") || host == "login.microsoftonline.com" {
+        "http_office"
+    } else if host.ends_with(".microsoft.com") || host == "microsoft.com" {
+        "http_microsoft"
+    } else {
+        "http_other"
+    };
+    record(phase, elapsed_ms.saturating_mul(1000), status as usize, 0);
+}
+
 pub fn record(phase: &'static str, duration_us: u64, messages: usize, chats: usize) {
     record_edge(phase, "finish", duration_us, messages, chats);
 }
