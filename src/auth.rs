@@ -647,8 +647,22 @@ impl TeamsSession {
                 .tokens
                 .lock()
                 .map_err(|_| tr("Could not open the session.").to_owned())?;
+            let started = Instant::now();
             let _ = session.ensure_skype(&mut tokens);
+            crate::live_trace::record(
+                "auth_skype",
+                started.elapsed().as_micros() as u64,
+                0,
+                0,
+            );
+            let started = Instant::now();
             let _ = session.ensure_graph(&mut tokens);
+            crate::live_trace::record(
+                "auth_graph",
+                started.elapsed().as_micros() as u64,
+                0,
+                0,
+            );
         }
         Ok(session)
     }
@@ -1070,11 +1084,19 @@ impl TeamsSession {
 
 pub fn restore_session(config: AuthConfig) -> Result<Option<TeamsSession>, String> {
     let key = crate::credentials::profile_key(&config.client_id);
+    let started = Instant::now();
     let Some(secret) = crate::credentials::load(&key)? else {
         return Ok(None);
     };
+    crate::live_trace::record(
+        "auth_secret_load",
+        started.elapsed().as_micros() as u64,
+        0,
+        0,
+    );
     let saved: SavedSession = serde_json::from_str(&secret)
         .map_err(|_| tr("Could not restore the saved session. Sign in again.").to_owned())?;
+    let started = Instant::now();
     let reply = token_grant(
         &config,
         &[
@@ -1086,8 +1108,21 @@ pub fn restore_session(config: AuthConfig) -> Result<Option<TeamsSession>, Strin
         tr("Restore session"),
     )
     .map_err(|_| tr("The saved session expired or requires confirmation. Sign in again.").to_owned())?;
+    crate::live_trace::record(
+        "auth_token_refresh",
+        started.elapsed().as_micros() as u64,
+        0,
+        0,
+    );
     let session = TeamsSession::from_login(config, reply)?;
+    let started = Instant::now();
     let _ = session.remember();
+    crate::live_trace::record(
+        "auth_remember",
+        started.elapsed().as_micros() as u64,
+        0,
+        0,
+    );
     Ok(Some(session))
 }
 

@@ -9,7 +9,7 @@ use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::HashMap;
 
-use super::client::TeamsClient;
+use super::client::{STARTUP_FALLBACK_TIMEOUT, STARTUP_REQUEST_TIMEOUT, TeamsClient};
 use super::me::whoami_data;
 
 // -- Response types for the native chat API --
@@ -2362,13 +2362,20 @@ fn is_onetoone_id(chat_id: &str) -> bool {
 
 /// Resolve the peer identity from the thread ID or its roster, then read the
 /// identity's profile. Message authors are not needed to name a conversation.
-async fn resolve_mate_name(client: &TeamsClient, chat_id: &str, self_oid: &str) -> Option<String> {
+/// Outcome of one identity lookup: a verified display name, a definitive
+/// answer that there is none (safe to negative-cache), or a transient
+/// failure that should be retried on the next refresh.
+async fn resolve_mate_name(
+    client: &TeamsClient,
+    chat_id: &str,
+    self_oid: &str,
+) -> Result<Option<String>, ()> {
     if let Some(peer) = direct_peer_id(chat_id, self_oid) {
         return peer_profile_name(client, &peer).await;
     }
-    let members = thread_member_mris(client, chat_id).await.ok()?;
+    let members = thread_member_mris(client, chat_id).await.map_err(|_| ())?;
     if !members.iter().any(|member| mri_is_self(member, self_oid)) {
-        return None;
+        return Ok(None);
     }
     let mut mates: Vec<&str> = members
         .iter()
@@ -2378,19 +2385,34 @@ async fn resolve_mate_name(client: &TeamsClient, chat_id: &str, self_oid: &str) 
     mates.sort_unstable_by_key(|mri| mri.to_ascii_lowercase());
     mates.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
     if mates.len() != 1 {
-        return None;
+        return Ok(None);
     }
-    let mate = oid_from_orgid_mri(mates[0])?;
+    let Some(mate) = oid_from_orgid_mri(mates[0]) else {
+        return Ok(None);
+    };
     peer_profile_name(client, &mate).await
 }
 
-async fn peer_profile_name(client: &TeamsClient, peer: &str) -> Option<String> {
-    let response = client.graph_get(&format!("/users/{peer}?$select=id,displayName")).await.ok()?;
-    let user: Value = response.json().await.ok()?;
-    let id = user.get("id")?.as_str()?;
-    if !id.eq_ignore_ascii_case(peer) { return None; }
-    user.get("displayName")?.as_str().map(str::trim)
-        .filter(|name| !name.is_empty()).map(str::to_owned)
+async fn peer_profile_name(client: &TeamsClient, peer: &str) -> Result<Option<String>, ()> {
+    let response = match client
+        .graph_get(&format!("/users/{peer}?$select=id,displayName"))
+        .await
+    {
+        Ok(response) => response,
+        Err(error) if format!("{error:#}").contains("HTTP 404 ") => return Ok(None),
+        Err(_) => return Err(()),
+    };
+    let user: Value = response.json().await.map_err(|_| ())?;
+    let id = user.get("id").and_then(Value::as_str).ok_or(())?;
+    if !id.eq_ignore_ascii_case(peer) {
+        return Ok(None);
+    }
+    Ok(user
+        .get("displayName")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned))
 }
 
 // ---------------------------------------------------------------------------
@@ -2402,6 +2424,9 @@ pub(crate) const MATE_CONCURRENCY: usize = 6;
 /// A cached mate name is trusted this long (renames are rare; a stale
 /// name heals on the next lookup after this).
 const MATE_TTL_SECS: u64 = 14 * 24 * 3600;
+/// Failed identity lookups (usually a Graph 404 for a peer the token cannot
+/// read) are retried only after this window instead of on every startup.
+const MATE_MISS_TTL_SECS: u64 = 6 * 3600;
 
 /// Persisted chat id -> (mate display name, resolved-at epoch secs). One
 /// file per profile beside its config. Best effort: an unreadable or
@@ -2409,27 +2434,35 @@ const MATE_TTL_SECS: u64 = 14 * 24 * 3600;
 #[derive(Debug, Default)]
 pub(crate) struct MateNames {
     names: HashMap<String, (String, u64)>,
+    misses: HashMap<String, u64>,
     path: Option<std::path::PathBuf>,
 }
 
 impl MateNames {
     pub(crate) fn load(path: Option<std::path::PathBuf>) -> Self {
         let mut names = HashMap::new();
+        let mut misses = HashMap::new();
         if let Some(text) = path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()) {
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
                 if let Some(obj) = v.as_object() {
                     for (k, e) in obj {
-                        if let (Some(n), Some(t)) = (
-                            e.get(0).and_then(|x| x.as_str()),
-                            e.get(1).and_then(|x| x.as_u64()),
-                        ) {
-                            names.insert(k.clone(), (n.to_string(), t));
+                        let Some(t) = e.get(1).and_then(|x| x.as_u64()) else {
+                            continue;
+                        };
+                        match e.get(0) {
+                            Some(serde_json::Value::String(n)) => {
+                                names.insert(k.clone(), (n.clone(), t));
+                            }
+                            Some(serde_json::Value::Null) => {
+                                misses.insert(k.clone(), t);
+                            }
+                            _ => {}
                         }
                     }
                 }
             }
         }
-        Self { names, path }
+        Self { names, misses, path }
     }
 
     pub(crate) fn get(&self, chat_id: &str, now: u64) -> Option<String> {
@@ -2439,7 +2472,19 @@ impl MateNames {
             .map(|(n, _)| n.clone())
     }
 
+    pub(crate) fn recent_miss(&self, chat_id: &str, now: u64) -> bool {
+        self.misses
+            .get(chat_id)
+            .is_some_and(|t| now.saturating_sub(*t) < MATE_MISS_TTL_SECS)
+    }
+
+    pub(crate) fn put_miss(&mut self, chat_id: &str, now: u64) {
+        self.names.remove(chat_id);
+        self.misses.insert(chat_id.to_string(), now);
+    }
+
     pub(crate) fn put(&mut self, chat_id: &str, name: &str, now: u64) {
+        self.misses.remove(chat_id);
         self.names
             .insert(chat_id.to_string(), (name.to_string(), now));
     }
@@ -2449,11 +2494,16 @@ impl MateNames {
         let Some(path) = self.path.as_ref() else {
             return;
         };
-        let obj: serde_json::Map<String, serde_json::Value> = self
+        let mut obj: serde_json::Map<String, serde_json::Value> = self
             .names
             .iter()
             .map(|(k, (n, t))| (k.clone(), serde_json::json!([n, t])))
             .collect();
+        for (k, t) in &self.misses {
+            if !self.names.contains_key(k) {
+                obj.insert(k.clone(), serde_json::json!([null, t]));
+            }
+        }
         let tmp = path.with_extension("json.tmp");
         let write = || -> std::io::Result<()> {
             if let Some(dir) = path.parent() {
@@ -2531,6 +2581,7 @@ pub(crate) async fn resolve_mates_cached(
                 Some(n) => {
                     out.insert(id.clone(), n);
                 }
+                None if g.recent_miss(&key, now) => {}
                 None => misses.push(id.clone()),
             }
         }
@@ -2538,7 +2589,7 @@ pub(crate) async fn resolve_mates_cached(
     if misses.is_empty() {
         return out;
     }
-    let found: Vec<(String, Option<String>)> = futures::stream::iter(misses)
+    let found: Vec<(String, Result<Option<String>, ()>)> = futures::stream::iter(misses)
         .map(|id| async move {
             let name = resolve_mate_name(client, &id, me).await;
             (id, name)
@@ -2549,15 +2600,23 @@ pub(crate) async fn resolve_mates_cached(
     let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
     let mut any = false;
     for (id, name) in found {
-        if let Some(n) = name {
-            let Some(key) = mate_cache_key(&id, me) else {
-                continue;
-            };
-            g.put(&key, &n, now);
-            out.insert(id, n);
-            any = true;
-        } else {
-            tracing::debug!("mate resolve failed for {}", id);
+        let Some(key) = mate_cache_key(&id, me) else {
+            continue;
+        };
+        match name {
+            Ok(Some(n)) => {
+                g.put(&key, &n, now);
+                out.insert(id, n);
+                any = true;
+            }
+            Ok(None) => {
+                g.put_miss(&key, now);
+                any = true;
+                tracing::debug!("mate resolve returned no name for {}", id);
+            }
+            Err(()) => {
+                tracing::debug!("mate resolve failed transiently for {}", id);
+            }
         }
     }
     if any {
@@ -3241,35 +3300,47 @@ fn directory_preview(message: &NativeMessage) -> String {
 }
 
 async fn fetch_chat_conversations(client: &TeamsClient, limit: usize) -> Result<Vec<Conversation>> {
-    // Strategy 1: CSA AFD endpoint with Bearer auth
-    let csa_url = format!(
-        "{}/teams/users/ME/conversations?view=mychats&pageSize={}",
-        client.csa_base(),
-        limit
+    // The native chat service is the endpoint that carries this session.
+    // CSA/chatsvcagg are legacy fallbacks: on a normal startup both returned
+    // 401 after a full round trip, and on an unstable link each could spend
+    // its whole deadline before the working service was even tried.
+    let timeout = Some(STARTUP_REQUEST_TIMEOUT);
+    let fallback_timeout = Some(STARTUP_FALLBACK_TIMEOUT);
+    let base = client.chat_service_url();
+    let url = format!(
+        "{}/v1/users/ME/conversations?view=mychats&pageSize={}",
+        base, limit
     );
-    tracing::debug!("Trying CSA endpoint: {}", csa_url);
-    let resp = match client.csa_get(&csa_url).await {
+    tracing::debug!("Trying chat service: {}", url);
+    let resp = match client.chat_get_with_timeout(&url, timeout, true).await {
         Ok(r) => r,
-        Err(e) => {
-            tracing::debug!("CSA endpoint failed: {:#}, trying chatsvcagg", e);
-            // Strategy 2: chatsvcagg with skypetoken auth
-            let base = client.chatsvcagg_url();
-            let url = format!(
-                "{}/api/v2/users/ME/conversations?view=mychats&pageSize={}",
-                base, limit
+        Err(primary) => {
+            tracing::debug!("chat service failed: {:#}, trying CSA", primary);
+            // Legacy fallback 1: CSA AFD endpoint with Bearer auth. These
+            // endpoints are a single short attempt: they only run when the
+            // native service failed and must not multiply the wait.
+            let csa_url = format!(
+                "{}/teams/users/ME/conversations?view=mychats&pageSize={}",
+                client.csa_base(),
+                limit
             );
-            tracing::debug!("Trying chatsvcagg: {}", url);
-            match client.chat_get(&url).await {
+            tracing::debug!("Trying CSA endpoint: {}", csa_url);
+            match client
+                .csa_get_with_timeout(&csa_url, fallback_timeout, false)
+                .await
+            {
                 Ok(r) => r,
-                Err(e2) => {
-                    tracing::debug!("chatsvcagg failed: {:#}, trying chat service", e2);
-                    // Strategy 3: chat service (amer.ng.msg) with skypetoken auth
-                    let base = client.chat_service_url();
+                Err(csa_error) => {
+                    tracing::debug!("CSA failed: {:#}, trying chatsvcagg", csa_error);
+                    // Legacy fallback 2: chatsvcagg with skypetoken auth.
+                    let base = client.chatsvcagg_url();
                     let url = format!(
-                        "{}/v1/users/ME/conversations?view=mychats&pageSize={}",
+                        "{}/api/v2/users/ME/conversations?view=mychats&pageSize={}",
                         base, limit
                     );
-                    client.chat_get(&url).await?
+                    client
+                        .chat_get_with_timeout(&url, fallback_timeout, false)
+                        .await?
                 }
             }
         }
@@ -6433,12 +6504,12 @@ mod mate_batch_tests {
         let id = format!("19:{ME}_{peer}@unq.gbl.spaces");
         let fake = Fake::start(vec![("GET", "/graph/users/bbbbbbbb-0000-0000-0000-000000000001", 200,
             json!({"id":peer,"displayName":"Blair Costa"}).to_string())]).await;
-        assert_eq!(resolve_mate_name(&fake.client(), &id, ME).await.as_deref(), Some("Blair Costa"));
+        assert_eq!(resolve_mate_name(&fake.client(), &id, ME).await.ok().flatten().as_deref(), Some("Blair Costa"));
         assert_eq!(fake.requests().len(), 1);
         let mismatch = Fake::start(vec![("GET", "/graph/users/bbbbbbbb-0000-0000-0000-000000000001", 200,
             json!({"id":ME,"displayName":"Alex Silva"}).to_string())]).await;
-        assert_eq!(resolve_mate_name(&mismatch.client(), &id, ME).await, None);
-        assert_eq!(resolve_mate_name(&fake.client(), &id, "cccccccc-0000-0000-0000-000000000001").await, None);
+        assert_eq!(resolve_mate_name(&mismatch.client(), &id, ME).await.ok().flatten(), None);
+        assert_eq!(resolve_mate_name(&fake.client(), &id, "cccccccc-0000-0000-0000-000000000001").await.ok().flatten(), None);
     }
 
     #[tokio::test]
@@ -6451,7 +6522,7 @@ mod mate_batch_tests {
         ];
         let own=json!({"id":"2","messagetype":"Text","imdisplayname":"Alex Silva","content":"Approved",
             "from":format!("https://chat.example.com/contacts/8:orgid:{ME}"),"originalarrivaltime":"2026-10-30T19:29:00Z"});
-        r.push(("GET","/csa/teams/users/ME/conversations",200,json!({"conversations":[{
+        r.push(("GET","/chat/v1/users/ME/conversations",200,json!({"conversations":[{
             "id":id,"threadProperties":{"topic":"Alex Silva"},"lastMessage":own
         }]}).to_string()));
         let fake=Fake::start(r).await;
@@ -6469,7 +6540,7 @@ mod mate_batch_tests {
 
     #[tokio::test]
     async fn missing_roster_never_uses_the_last_sender_as_a_direct_chat_title() {
-        let fake=Fake::start(vec![("GET","/csa/teams/users/ME/conversations",200,
+        let fake=Fake::start(vec![("GET","/chat/v1/users/ME/conversations",200,
             json!({"conversations":[{"id":"19:no-roster@unq.gbl.spaces","lastMessage":{"imdisplayname":"Alex Silva","content":"Approved"}}]}).to_string())]).await;
         let chats=list_chats_with_cache(&fake.client(),10,ME,&Mutex::new(MateNames::default()),1_000).await.unwrap();
         assert_eq!(chats[0].name,"[Direct message]");assert!(!chats[0].peer_name_verified);
@@ -6484,13 +6555,12 @@ mod mate_batch_tests {
         let got = resolve_mates_cached(&fake.client(), &ids(), ME, &cache, 1_000, 2).await;
         assert_eq!(got.len(), 2);
         assert!(!got.contains_key("19:two@unq.gbl.spaces"));
+        let key = mate_cache_key("19:two@unq.gbl.spaces", ME).unwrap();
+        let guard = cache.lock().unwrap();
+        assert!(guard.get(&key, 1_000).is_none());
         assert!(
-            cache
-                .lock()
-                .unwrap()
-                .get(&mate_cache_key("19:two@unq.gbl.spaces",ME).unwrap(), 1_000)
-                .is_none(),
-            "failures are retried later"
+            guard.recent_miss(&key, 1_000),
+            "a failed lookup is suppressed for a short window"
         );
     }
 
@@ -6514,6 +6584,15 @@ mod mate_batch_tests {
                 .is_none(),
             "stale names are looked up again"
         );
+        let mut misses = MateNames::load(Some(path.clone()));
+        misses.put_miss("19:missing@unq.gbl.spaces", 10);
+        misses.save();
+        let back = MateNames::load(Some(path.clone()));
+        assert!(back.recent_miss("19:missing@unq.gbl.spaces", 20));
+        assert!(!back.recent_miss(
+            "19:missing@unq.gbl.spaces",
+            10 + MATE_MISS_TTL_SECS + 1
+        ));
         // Corrupt file: empty cache, no panic.
         std::fs::write(&path, "not json").unwrap();
         assert!(

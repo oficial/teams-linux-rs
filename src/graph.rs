@@ -1742,20 +1742,28 @@ pub fn load_chats(session: TeamsSession) -> Result<LoadedChats, String> {
     let client = session.native_client()?;
     let (fallback_id, fallback_name) = session.account_hint();
     let (chats, user) = runtime()?.block_on(async {
-        // Reuse the same /me response already loaded with the chat directory;
-        // profile display fields do not need another request or token scope.
-        let user = match client.graph_get("/me").await {
-            Ok(response) => response.json::<OwnProfile>().await.ok(),
-            Err(_) => None,
+        // Load the profile and the chat directory together; the directory
+        // only needs the token's account id to key mate names. A slow /me
+        // must not delay the first chat list.
+        let profile = async {
+            match tokio::time::timeout(Duration::from_secs(2), client.graph_get("/me")).await {
+                Ok(Ok(response)) => response.json::<OwnProfile>().await.ok(),
+                _ => None,
+            }
         };
-        let owner = user
-            .as_ref()
-            .map(|user| user.id.as_str())
-            .unwrap_or(&fallback_id);
-        let chats = ost::api::list_chats_data_for_owner(&client, 100, owner)
-            .await
-            .map_err(native_error)?;
-        Ok::<_, String>((chats, user))
+        if fallback_id.trim().is_empty() {
+            let user = profile.await;
+            let owner = user.as_ref().map(|user| user.id.as_str()).unwrap_or("");
+            let chats = ost::api::list_chats_data_for_owner(&client, 100, owner)
+                .await
+                .map_err(native_error)?;
+            Ok::<_, String>((chats, user))
+        } else {
+            let chats = ost::api::list_chats_data_for_owner(&client, 100, &fallback_id);
+            let (chats, user) = tokio::join!(chats, profile);
+            let chats = chats.map_err(native_error)?;
+            Ok::<_, String>((chats, user))
+        }
     })?;
     let (user_id, user_name, user_email, company_name) = match user {
         Some(user) => {
