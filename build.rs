@@ -39,5 +39,26 @@ fn main() {
         .filter(|text| matches!(text.len(),40|64) && text.bytes().all(|byte|byte.is_ascii_hexdigit()))
         .unwrap_or_else(|| "unknown".into());
     println!("cargo:rerun-if-changed=.git/HEAD");
+    for path in [".git/refs/tags", ".git/packed-refs"] {
+        if Path::new(path).exists() {
+            println!("cargo:rerun-if-changed={path}");
+        }
+    }
     println!("cargo:rustc-env=TEAMS_BUILD_REVISION={revision}");
+    let described = Command::new("git")
+        .args(["describe", "--tags", "--always", "--dirty"])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .map(|text| text.trim().to_owned())
+        .filter(|text| {
+            !text.is_empty()
+                && text.len() <= 128
+                && text.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'+')
+                })
+        })
+        .unwrap_or_else(|| "unknown".into());
+    println!("cargo:rustc-env=TEAMS_BUILD_VERSION={described}");
 }

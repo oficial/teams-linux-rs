@@ -18,20 +18,23 @@ pub enum Page {
     Accessibility,
     Notifications,
     Devices,
+    About,
 }
 
 impl Page {
-    pub const ALL: [Self; 5] = [Self::Appearance, Self::Chats, Self::Accessibility, Self::Notifications, Self::Devices];
+    pub const ALL: [Self; 6] = [Self::Appearance, Self::Chats, Self::Accessibility, Self::Notifications, Self::Devices, Self::About];
     pub fn title(self) -> &'static str {
         match self {
             Self::Appearance => tr("Appearance"), Self::Chats => tr("Chats and channels"),
             Self::Accessibility => tr("Accessibility"), Self::Notifications => tr("Notifications and sounds"), Self::Devices => tr("Devices"),
+            Self::About => tr("About"),
         }
     }
     fn icon(self) -> crate::Icon {
         match self {
             Self::Appearance => crate::Icon::Theme, Self::Chats => crate::Icon::Chat,
             Self::Accessibility => crate::Icon::Format, Self::Notifications => crate::Icon::Activity, Self::Devices => crate::Icon::Speaker,
+            Self::About => crate::Icon::Help,
         }
     }
     pub fn matches(self, query: &str) -> bool {
@@ -41,6 +44,7 @@ impl Page {
             Self::Accessibility => "accessibility reading font size zoom line spacing",
             Self::Notifications => "notifications sounds calls meetings alerts banners gnome",
             Self::Devices => "devices audio microphone speaker output test",
+            Self::About => "about version commit build source digest app information",
         };
         let normalize = |value: &str| value.to_lowercase().chars().map(|c| match c {
             'á' | 'à' | 'ã' | 'â' => 'a', 'é' | 'ê' => 'e', 'í' => 'i',
@@ -54,7 +58,8 @@ impl Page {
     pub fn demo() -> Self {
         std::env::args().find_map(|arg| match arg.strip_prefix("--settings-page-demo=")? {
             "chats" => Some(Self::Chats), "accessibility" => Some(Self::Accessibility),
-            "notifications" => Some(Self::Notifications), "devices" => Some(Self::Devices), _ => None,
+            "notifications" => Some(Self::Notifications), "devices" => Some(Self::Devices),
+            "about" => Some(Self::About), _ => None,
         }).unwrap_or_default()
     }
 }
@@ -110,6 +115,7 @@ pub fn view(state: &TeamsApp, width: f32) -> Element<'_, AppMessage> {
         Page::Accessibility => reading_content(state),
         Page::Notifications => notifications_content(state),
         Page::Devices => audio_content(state),
+        Page::About => about_content(state),
     };
     let mut content = column![body].spacing(16);
     if !state.settings_error.is_empty() {
@@ -129,6 +135,68 @@ pub fn view(state: &TeamsApp, width: f32) -> Element<'_, AppMessage> {
     ].spacing(0).width(Fill).height(Fill);
     row![sidebar, container(space::vertical()).width(1).height(Fill).style(ui_surface(Tone::Border, false, 0.0)),
         container(detail).width(Fill).height(Fill).style(ui_surface(Tone::Canvas, false, 0.0))].height(Fill).into()
+}
+
+fn about_content(state: &TeamsApp) -> Element<'_, AppMessage> {
+    let info = crate::version::current();
+    let version_value = if info.has_commit() {
+        format!("{} · commit {}", info.package, info.short_commit())
+    } else {
+        format!("{} · {} {}", info.package, tr("local build"), info.short_digest())
+    };
+    let build_value = if info.describe == "unknown" {
+        format!("{} {}", tr("local build"), info.short_digest())
+    } else {
+        info.describe.to_owned()
+    };
+    let mut details = column![
+        row![text(tr("Version")).size(13).style(ui_text(Tone::Secondary)), space::horizontal(),
+            text(version_value).size(14).font(semibold()).style(ui_text(Tone::Text))]
+            .spacing(12).align_y(Alignment::Center),
+        row![text(tr("Build")).size(13).style(ui_text(Tone::Secondary)), space::horizontal(),
+            text(build_value).size(13).style(ui_text(Tone::Text))]
+            .spacing(12).align_y(Alignment::Center),
+        row![text(tr("Commit")).size(13).style(ui_text(Tone::Secondary)), space::horizontal(),
+            text(info.short_commit()).size(13).style(ui_text(Tone::Text))]
+            .spacing(12).align_y(Alignment::Center),
+        row![text(tr("Source digest")).size(13).style(ui_text(Tone::Secondary)), space::horizontal(),
+            text(info.short_digest()).size(13).style(ui_text(Tone::Text))]
+            .spacing(12).align_y(Alignment::Center),
+        text(tr("These details identify the exact build when reporting an issue."))
+            .size(13)
+            .style(ui_text(Tone::Secondary)),
+    ].spacing(12).width(Fill);
+    if info.is_dirty() {
+        details = details.push(
+            text(tr("Local changes are included in this build."))
+                .size(13)
+                .style(ui_text(Tone::Danger)),
+        );
+    }
+    let mut copy = row![
+        secondary_button(tr("Copy version information"), Some(AppMessage::CopyVersionInfo)),
+    ].spacing(12).align_y(Alignment::Center);
+    if state.version_info_copied {
+        copy = copy.push(
+            text(tr("Version information copied."))
+                .size(12)
+                .style(ui_text(Tone::Secondary)),
+        );
+    }
+    details = details.push(copy);
+
+    column![
+        card(row![
+            crate::brand_logo(48.0),
+            column![
+                text("Teams Linux").size(20).font(semibold()).style(ui_text(Tone::Text)),
+                text(tr("Native GPU-rendered Microsoft Teams client for Linux."))
+                    .size(13)
+                    .style(ui_text(Tone::Secondary)),
+            ].spacing(4).width(Fill),
+        ].spacing(16).align_y(Alignment::Center)),
+        card(details),
+    ].spacing(12).into()
 }
 
 fn card<'a>(body: impl Into<Element<'a, AppMessage>>) -> Element<'a, AppMessage> {
@@ -846,6 +914,8 @@ mod tests {
         assert!(Page::Appearance.matches("APARENCIA"));
         assert!(Page::Accessibility.matches("fonte zoom"));
         assert!(Page::Devices.matches("audio microfone"));
+        assert!(Page::About.matches("sobre versao commit build"));
+        assert!(Page::About.matches("version digest"));
         assert!(!Page::Chats.matches("audio"));
         assert!(!Page::Devices.matches("audio inexistente"));
         assert!(Page::ALL.iter().all(|page| page.matches("  ")));
