@@ -1093,6 +1093,7 @@ enum AppMessage {
     VoiceMessagePlayed(String, Result<(), String>),
     BrowserAuthenticationComplete(Result<auth::BrowserSignInOutcome, String>),
     AuthenticationComplete(Result<TeamsSession, String>),
+    RetryChatsLoad(u64),
     ChatsLoaded(Result<LoadedChats, String>),
     ChatCacheSaved(Result<(), String>),
     TeamsLoaded(Result<(TeamsSession, Vec<TeamSummary>), String>),
@@ -2465,7 +2466,10 @@ struct TeamsApp {
     chat_list_search: Option<String>,
     chat_organization: chat_sidebar::Organization,
     chat_organization_store: Option<chat_sidebar::Store>,
+    chat_organization_account: Option<String>,
     chat_organization_loaded: bool,
+    chat_load_retries: u8,
+    chat_load_error: Option<String>,
     chat_organization_revision: u64,
     sidebar_menu_open: bool,
     selected_chat: Option<String>,
@@ -5156,6 +5160,9 @@ impl TeamsApp {
         } else {
             Task::none()
         };
+        // Favorites come from a local file and must paint even before auth or
+        // when the chat service is temporarily unreachable.
+        let organization_task = state.ensure_chat_organization_loaded();
         // Decode the persisted local background off the UI thread; boot never
         // waits for image I/O.
         let background_task = if !state.demo_mode
@@ -5170,7 +5177,7 @@ impl TeamsApp {
         } else {
             Task::none()
         };
-        let task = Task::batch([task, background_task]);
+        let task = Task::batch([task, background_task, organization_task]);
         if state.demo_mode && std::env::args().any(|arg| arg == "--startup-demo") {
             state.startup_loading = true;
             state.restoring_session = true;
@@ -5399,10 +5406,23 @@ impl TeamsApp {
         self.chat_organization=Default::default();
         self.chat_organization_revision=0;
         self.chat_organization_loaded=false;
+        self.chat_organization_account=None;
         let Some(store)=chat_sidebar::Store::for_account(&self.user_id) else {return Task::none();};
         self.chat_organization_store=Some(store.clone());
+        self.chat_organization_account=Some(self.user_id.clone());
         let epoch=self.session_epoch;let account=self.user_id.clone();
         Task::perform(background::run(move||store.load()),move|result|AppMessage::SidebarLoaded(epoch,account,result))
+    }
+
+    /// Local favorites do not depend on the chat service being reachable.
+    fn ensure_chat_organization_loaded(&mut self) -> Task<AppMessage> {
+        if self.demo_mode || self.user_id.trim().is_empty() {
+            return Task::none();
+        }
+        if self.chat_organization_account.as_deref() == Some(self.user_id.as_str()) {
+            return Task::none();
+        }
+        self.load_chat_organization()
     }
 
     fn save_chat_organization(&mut self) -> Task<AppMessage> {
@@ -6138,7 +6158,10 @@ impl TeamsApp {
             chat_list_search: None,
             chat_organization: Default::default(),
             chat_organization_store: None,
+            chat_organization_account: None,
             chat_organization_loaded: false,
+            chat_load_retries: 0,
+            chat_load_error: None,
             chat_organization_revision: 0,
             sidebar_menu_open: false,
             selected_chat: None,
@@ -16746,6 +16769,12 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                     let notices = notifications::apply_incoming_messages(
                         &state.chats, &mut loaded.chats, visible_at_bottom,
                     );
+                    state.chat_load_retries = 0;
+                    if let Some(pending) = state.chat_load_error.take()
+                        && state.status == pending
+                    {
+                        state.status.clear();
+                    }
                     let mut post_refresh_tasks = Vec::new();
                     let identity_recovered = state.user_id.is_empty() && !loaded.user_id.is_empty();
                     if identity_recovered {
@@ -16758,10 +16787,8 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                         if !state.drafts_loaded {
                             post_refresh_tasks.push(state.load_drafts());
                         }
-                        if !state.chat_organization_loaded {
-                            post_refresh_tasks.push(state.load_chat_organization());
-                        }
                     }
+                    post_refresh_tasks.push(state.ensure_chat_organization_loaded());
                     if (state.user_name.is_empty() || state.user_name == "Conta autenticada" || state.user_name == "Conta Microsoft")
                         && !loaded.user_name.is_empty()
                     {
@@ -21451,7 +21478,10 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             state.chat_list_filter = ChatListFilter::Recent;
             state.chat_organization=Default::default();
             state.chat_organization_store=None;
+            state.chat_organization_account=None;
             state.chat_organization_loaded=false;
+            state.chat_load_retries=0;
+            state.chat_load_error=None;
             state.sidebar_menu_open=false;
             state.global_people_sequence = state.global_people_sequence.wrapping_add(1);
             state.global_people_results.clear();
@@ -21490,6 +21520,24 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             } else {
                 "Conta autenticada".to_owned()
             };
+            let organization_task = state.ensure_chat_organization_loaded();
+            state.loading_chats = true;
+            let load = Task::perform(
+                background::run(move || {
+                    let _ = session.remember();
+                    load_chats_with_hidden_cache(session)
+                }),
+                AppMessage::ChatsLoaded,
+            );
+            Task::batch([load, organization_task])
+        }
+        AppMessage::RetryChatsLoad(epoch) => {
+            if epoch != state.session_epoch || state.demo_mode || state.loading_chats {
+                return Task::none();
+            }
+            let Some(session) = state.session.clone() else {
+                return Task::none();
+            };
             state.loading_chats = true;
             Task::perform(
                 background::run(move || {
@@ -21507,6 +21555,8 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
         }
         AppMessage::ChatsLoaded(Ok(loaded)) => {
             state.loading_chats = false;
+            state.chat_load_retries = 0;
+            state.chat_load_error = None;
             let saved = loaded.session.is_persistent();
             state.status.clear();
             if !saved {
@@ -21550,7 +21600,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                 if selected_unread { state.selected_chat.clone() } else { None };
             let presence_task = Task::batch([state.presence_refresh_task(false), state.automatic_presence_task()]);
             state.restore_draft();
-            let drafts_task = Task::batch([state.load_drafts(),state.load_chat_organization()]);
+            let drafts_task = Task::batch([state.load_drafts(), state.ensure_chat_organization_loaded()]);
             let activity_task = load_activity_feed_task(state, false);
             let call_history_task = load_call_history_task(state, false);
             let cache_task = state.chat_cache_save_task();
@@ -21588,7 +21638,22 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
         }
         AppMessage::ChatsLoaded(Err(error)) => {
             state.loading_chats = false;
-            state.status = error;
+            state.status = error.clone();
+            state.chat_load_error = Some(error);
+            if !state.demo_mode
+                && state.session.is_some()
+                && state.chat_load_retries < 2
+            {
+                state.chat_load_retries += 1;
+                let epoch = state.session_epoch;
+                let delay = Duration::from_secs(if state.chat_load_retries == 1 { 2 } else { 5 });
+                return Task::perform(
+                    async move {
+                        futures_timer::Delay::new(delay).await;
+                    },
+                    move |_| AppMessage::RetryChatsLoad(epoch),
+                );
+            }
             Task::none()
         }
         AppMessage::ChatCacheSaved(result) => {
@@ -23122,7 +23187,10 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             state.chat_list_filter = ChatListFilter::Recent;
             state.chat_organization=Default::default();
             state.chat_organization_store=None;
+            state.chat_organization_account=None;
             state.chat_organization_loaded=false;
+            state.chat_load_retries=0;
+            state.chat_load_error=None;
             state.sidebar_menu_open=false;
             state.reaction_picker_for = None;
             state.reaction_participants_for = None;
@@ -26676,6 +26744,38 @@ mod tests {
         assert_eq!(state.draft,"Rascunho");assert!(!state.desktop_message_notices.has_worker());assert!(!state.desktop_call_notices.has_worker());
         assert!(state.native_call.is_none() && state.audio_test_busy.is_none());
         assert!(settings::Page::Notifications.matches("notificacoes sons"));
+    }
+
+    #[test]
+    fn chat_load_failure_retries_and_local_favorites_load_independently() {
+        let mut state = TeamsApp::from_client_id(String::new());
+        state.demo_mode = false;
+        state.session = Some(auth::TeamsSession::test_fixture());
+        state.user_id = "owner-1".into();
+        state.loading_chats = true;
+        let retry = update_inner(
+            &mut state,
+            AppMessage::ChatsLoaded(Err("Could not open the Teams/Skype session.".into())),
+        );
+        assert!(retry.units() > 0, "a transient chat load failure must schedule a retry");
+        assert_eq!(state.chat_load_retries, 1);
+        assert_eq!(state.status, "Could not open the Teams/Skype session.");
+        assert!(state.chat_load_error.is_some());
+        assert!(!state.loading_chats);
+
+        // Local favorites load from disk without waiting for any chat fetch.
+        let org_task = state.ensure_chat_organization_loaded();
+        assert!(org_task.units() > 0);
+        assert_eq!(state.chat_organization_account.as_deref(), Some("owner-1"));
+        let epoch = state.session_epoch;
+        let mut organization = chat_sidebar::Organization::default();
+        organization.favorite("19:chat@thread.v2", true).unwrap();
+        let _ = update_inner(
+            &mut state,
+            AppMessage::SidebarLoaded(epoch, "owner-1".into(), Ok(organization)),
+        );
+        assert!(state.chat_organization_loaded);
+        assert!(state.chat_organization.is_favorite("19:chat@thread.v2"));
     }
 
     #[test]

@@ -216,17 +216,43 @@ pub(crate) enum WebViewReply {
     Failed { message: String },
 }
 
+fn build_agent() -> Agent {
+    Agent::config_builder()
+        .http_status_as_error(false)
+        .max_idle_age(Duration::from_secs(20))
+        .timeout_connect(Some(Duration::from_secs(5)))
+        .timeout_global(Some(Duration::from_secs(25)))
+        .build()
+        .new_agent()
+}
+
 fn agent() -> Agent {
     static AGENT: OnceLock<Mutex<Option<(u64, Agent)>>> = OnceLock::new();
-    crate::network::cached(&AGENT, || {
-        Agent::config_builder()
-            .http_status_as_error(false)
-            .max_idle_age(Duration::from_secs(20))
-            .timeout_connect(Some(Duration::from_secs(5)))
-            .timeout_global(Some(Duration::from_secs(25)))
-            .build()
-            .new_agent()
-    })
+    crate::network::cached(&AGENT, build_agent)
+}
+
+enum AuthzError {
+    Transport,
+    Response,
+}
+
+fn exchange_skype_authz_once(
+    client: &Agent,
+    url: &str,
+    aad: &str,
+) -> Result<(u16, Value), AuthzError> {
+    let mut response = client
+        .post(url)
+        .header("Authorization", &format!("Bearer {aad}"))
+        .header("Content-Length", "0")
+        .send_empty()
+        .map_err(|_| AuthzError::Transport)?;
+    let status = response.status().as_u16();
+    let body = response
+        .body_mut()
+        .read_json()
+        .map_err(|_| AuthzError::Response)?;
+    Ok((status, body))
 }
 
 fn oauth_error(reply: &TokenReply, status: u16, stage: &str) -> String {
@@ -736,18 +762,22 @@ impl TeamsSession {
     }
 
     fn exchange_skype_authz(&self, aad: &str) -> Result<(u16, Value), String> {
-        let mut response = agent()
-            .post(&self.config.authz_url)
-            .header("Authorization", &format!("Bearer {aad}"))
-            .header("Content-Length", "0")
-            .send_empty()
-            .map_err(|_| tr("Could not open the Teams/Skype session.").to_owned())?;
-        let status = response.status().as_u16();
-        let body: Value = response
-            .body_mut()
-            .read_json()
-            .map_err(|_| tr("Invalid Teams/Skype session response.").to_owned())?;
-        Ok((status, body))
+        let url = self.config.authz_url.as_str();
+        let result = match exchange_skype_authz_once(&agent(), url, aad) {
+            Ok(value) => Ok(value),
+            Err(_) => {
+                // authz is an empty idempotent exchange. A transient socket,
+                // TLS or network-switch failure must not turn startup into a
+                // cache-only session: retry once on a brand-new pool.
+                crate::network::refresh();
+                crate::live_trace::record("auth_skype_retry", 0, 0, 0);
+                exchange_skype_authz_once(&build_agent(), url, aad)
+            }
+        };
+        result.map_err(|error| match error {
+            AuthzError::Transport => tr("Could not open the Teams/Skype session.").to_owned(),
+            AuthzError::Response => tr("Invalid Teams/Skype session response.").to_owned(),
+        })
     }
 
     fn parse_authz_expires_in(body: &Value) -> Option<u64> {
@@ -1911,6 +1941,43 @@ mod tests {
         assert!(tokens.graph.is_none());
         assert!(tokens.skype.is_some());
         server.join().unwrap();
+    }
+
+    #[test]
+    fn authz_transport_failure_retries_once_with_a_fresh_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let worker = thread::spawn(move || {
+            let (mut first, _) = listener.accept().unwrap();
+            first.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut buffer = [0u8; 4096];
+            let _ = first.read(&mut buffer);
+            drop(first);
+            let (mut second, _) = listener.accept().unwrap();
+            second.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let _ = second.read(&mut buffer);
+            let body = r#"{"tokens":{"skypeToken":"skype-retry","expiresIn":3600}}"#;
+            write!(
+                second,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .unwrap();
+        });
+        let session = session_with_tokens(
+            config_for(&base),
+            AccessToken::new("aad-test".into(), Some(3600)),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(session.skype_token().unwrap(), "skype-retry");
+        assert_eq!(
+            session.tokens.lock().unwrap().skype.as_ref().map(|t| t.value.as_str()),
+            Some("skype-retry")
+        );
+        worker.join().unwrap();
     }
 
     #[test]
