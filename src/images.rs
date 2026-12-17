@@ -1686,9 +1686,9 @@ fn build_agent() -> ureq::Agent {
         .new_agent()
 }
 
-fn agent() -> &'static ureq::Agent {
-    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    AGENT.get_or_init(build_agent)
+fn agent() -> ureq::Agent {
+    static AGENT: OnceLock<std::sync::Mutex<Option<(u64, ureq::Agent)>>> = OnceLock::new();
+    crate::network::cached(&AGENT, build_agent)
 }
 
 fn send_with_fresh_retry<F>(
@@ -1697,11 +1697,13 @@ fn send_with_fresh_retry<F>(
 where
     F: FnMut(&ureq::Agent) -> Result<ureq::http::Response<ureq::Body>, ureq::Error>,
 {
-    match request(agent()) {
+    let client = agent();
+    match request(&client) {
         Ok(response) => Ok(response),
         Err(_) => {
-            // Stale keep-alive sockets after idle/NAT/suspend fail on non-GET requests.
-            // Retry once on a brand-new connection before reporting an error.
+            // Stale keep-alive sockets after idle/NAT/suspend/network switch
+            // fail on non-GET requests. Retry once on a brand-new connection.
+            crate::network::refresh();
             let fresh = build_agent();
             request(&fresh)
         }

@@ -238,11 +238,13 @@ pub(crate) enum WebViewReply {
     Failed { message: String },
 }
 
-fn agent() -> &'static Agent {
-    static AGENT: OnceLock<Agent> = OnceLock::new();
-    AGENT.get_or_init(|| {
+fn agent() -> Agent {
+    static AGENT: OnceLock<Mutex<Option<(u64, Agent)>>> = OnceLock::new();
+    crate::network::cached(&AGENT, || {
         Agent::config_builder()
             .http_status_as_error(false)
+            .max_idle_age(Duration::from_secs(20))
+            .timeout_connect(Some(Duration::from_secs(5)))
             .timeout_global(Some(Duration::from_secs(25)))
             .build()
             .new_agent()

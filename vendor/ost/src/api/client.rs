@@ -4,7 +4,7 @@
 
 use anyhow::{Context, Result, bail};
 
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::auth::TokenStore;
@@ -75,16 +75,34 @@ pub struct TeamsClient {
 /// Process-wide shared HTTP client: one connection pool for all calls.
 /// `Client::clone` is cheap — clones share the pool. OstMac §77: TCP/TLS
 /// connect is capped at [`CONNECT_TIMEOUT`] (a dead network fails fast
-/// instead of hanging a section load forever).
+/// instead of hanging a section load forever). The pool is rebuilt when the
+/// local network generation changes so sockets bound to a vanished Wi-Fi or
+/// VPN address are not reused after switching to tethering.
 pub fn shared_http() -> reqwest::Client {
-    static HTTP: OnceLock<reqwest::Client> = OnceLock::new();
-    HTTP.get_or_init(|| {
-        reqwest::Client::builder()
-            .connect_timeout(CONNECT_TIMEOUT)
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new())
-    })
-    .clone()
+    static HTTP: OnceLock<Mutex<(u64, reqwest::Client)>> = OnceLock::new();
+    let generation = crate::netchange::generation();
+    let slot = HTTP.get_or_init(|| {
+        Mutex::new((crate::netchange::generation(), build_http()))
+    });
+    let mut cached = slot.lock().unwrap_or_else(|error| error.into_inner());
+    if cached.0 != generation {
+        *cached = (generation, build_http());
+    }
+    cached.1.clone()
+}
+
+fn build_http() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .pool_idle_timeout(Duration::from_secs(30))
+        .tcp_keepalive(Duration::from_secs(20))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
+
+/// Unpooled client for the single retry after a transport failure.
+fn fresh_http() -> reqwest::Client {
+    build_http()
 }
 
 /// Connect deadline for every request on the shared client (§77).
@@ -127,6 +145,24 @@ trait SendObserved {
     ) -> impl std::future::Future<Output = reqwest::Result<reqwest::Response>> + Send;
 }
 
+async fn send_request_observed(
+    client: &reqwest::Client,
+    request: reqwest::Result<reqwest::Request>,
+    method: &'static str,
+    url: &str,
+) -> reqwest::Result<reqwest::Response> {
+    let t0 = Instant::now();
+    let r = match request {
+        Ok(request) => client.execute(request).await,
+        Err(error) => Err(error),
+    };
+    if let Some(f) = OBSERVER.get() {
+        let status = r.as_ref().map(|response| response.status().as_u16()).unwrap_or(0);
+        f(method, url, status, t0.elapsed().as_millis() as u64);
+    }
+    r
+}
+
 impl SendObserved for reqwest::RequestBuilder {
     fn send_observed(
         self,
@@ -138,16 +174,9 @@ impl SendObserved for reqwest::RequestBuilder {
             Some(t) => self.timeout(t),
             None => self,
         };
+        let (client, request) = rb.build_split();
         let url = url.to_string();
-        async move {
-            let t0 = Instant::now();
-            let r = rb.send().await;
-            if let Some(f) = OBSERVER.get() {
-                let status = r.as_ref().map(|x| x.status().as_u16()).unwrap_or(0);
-                f(method, &url, status, t0.elapsed().as_millis() as u64);
-            }
-            r
-        }
+        async move { send_request_observed(&client, request, method, &url).await }
     }
 }
 
@@ -313,9 +342,20 @@ impl TeamsClient {
             Ok(response) => Ok(response),
             Err(error) => {
                 if let Some(retry) = retry {
-                    tracing::debug!("GET {} failed ({}); retrying once", url, error);
-                    retry
-                        .send_observed("GET", url, timeout)
+                    tracing::debug!(
+                        "GET {} failed ({}); retrying once on a fresh connection pool",
+                        url,
+                        error
+                    );
+                    // A stale keep-alive socket from before a network switch
+                    // must not be picked again by the retry.
+                    crate::netchange::refresh();
+                    let retry = match timeout {
+                        Some(t) => retry.timeout(t),
+                        None => retry,
+                    };
+                    let fresh = fresh_http();
+                    send_request_observed(&fresh, retry.build(), "GET", url)
                         .await
                         .with_context(|| format!("GET {} failed after retry", url))
                 } else {

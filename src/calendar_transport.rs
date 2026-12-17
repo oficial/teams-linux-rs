@@ -10,20 +10,22 @@ use crate::{
 use chrono::{DateTime, Utc};
 use std::{sync::OnceLock, time::Duration};
 
-fn client() -> Result<&'static reqwest::Client, String> {
-    static HTTP: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
-    HTTP.get_or_init(|| {
-        reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(8))
-            .timeout(Duration::from_secs(20))
-            .pool_idle_timeout(Duration::from_secs(25))
-            .tcp_keepalive(Duration::from_secs(15))
-            .build()
-            .map_err(|_| "Não foi possível iniciar a conexão do calendário.".into())
-    })
-    .as_ref()
-    .map_err(Clone::clone)
+fn build_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(20))
+        .pool_idle_timeout(Duration::from_secs(25))
+        .tcp_keepalive(Duration::from_secs(15))
+        .build()
+        .map_err(|_| "Não foi possível iniciar a conexão do calendário.".into())
+}
+
+fn client() -> Result<reqwest::Client, String> {
+    static HTTP: OnceLock<
+        std::sync::Mutex<Option<(u64, Result<reqwest::Client, String>)>>,
+    > = OnceLock::new();
+    crate::network::cached(&HTTP, build_client)
 }
 
 #[derive(Clone)]
