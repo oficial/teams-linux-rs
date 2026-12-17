@@ -33,6 +33,7 @@ pub fn view(state: &TeamsApp) -> Element<'_, AppMessage> {
         .style(|theme, status| text_editor::Style {
             background: tone(theme, Tone::Surface).into(),
             border: Border::default(),
+            selection: tone(theme, Tone::TextSelection),
             ..text_editor::default(theme, status)
         })
         .key_binding(move |key| edit_key(key, &save, can_save, !saving));

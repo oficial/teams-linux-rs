@@ -10797,7 +10797,12 @@ impl TeamsApp {
                     settings.clone(),
                     message_body::composer_highlight_format,
                 )
-                .style(|theme,status|text_editor::Style{background:tone(theme,Tone::Surface).into(),border:Border::default(),..text_editor::default(theme,status)});
+                .style(|theme,status|text_editor::Style{
+                    background: tone(theme, Tone::Surface).into(),
+                    border: Border::default(),
+                    selection: tone(theme, Tone::TextSelection),
+                    ..text_editor::default(theme,status)
+                });
             if !self.formatting_open {
                 let enter_sends = self.preferences.enter_sends;
                 editor = editor.key_binding(move |key| settings::composer_key(key, enter_sends));
@@ -30116,6 +30121,7 @@ fn draft_code_box<'a>(
             .style(|theme, status| text_editor::Style {
                 background: tone(theme, Tone::Canvas).into(),
                 border: Border::default(),
+                selection: tone(theme, Tone::TextSelection),
                 ..text_editor::default(theme, status)
             }),
     ].spacing(8))
@@ -30192,7 +30198,7 @@ fn table_cell_input(theme: &Theme, status: text_input::Status, header: bool) -> 
         icon: tone(theme, Tone::Secondary),
         placeholder: tone(theme, Tone::Muted),
         value: tone(theme, Tone::Text),
-        selection: tone(theme, Tone::SelectedHover),
+        selection: tone(theme, Tone::TextSelection),
     }
 }
 

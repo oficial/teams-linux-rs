@@ -51,6 +51,8 @@ pub enum Tone {
     Mention,
     MentionEveryone,
     SelectedHover,
+    /// Text selection inside inputs and editors; visible on both themes.
+    TextSelection,
     Border,
     /// Quiet stroke for quote cards and reaction rings.
     QuoteBar,
@@ -104,14 +106,15 @@ pub fn tone(theme: &Theme, role: Tone) -> Color {
         Tone::Hover => (0xf0f0f4, 0x292929),
         Tone::MentionEveryone => (0x953e46, 0xe27c7f),
         Tone::Mention => (0x9b3a1c, 0xe8825e),
-        Tone::PickerSelected => (0xe8eafa, 0x333333),
-        Tone::Selected => (0xe8eafa, 0x242424),
-        Tone::SelectedHover => (0xdfe2f6, 0x2e2e2e),
-        Tone::Border => (0xe1e1e6, 0x2e2e2e),
-        Tone::QuoteBar => (0x686873, 0x757575),
-        Tone::MenuText => (0x24242b, 0xd6d6d6),
-        Tone::MenuBorder => (0xd1d1d6, 0x3d3d3d),
-        Tone::SettingsBorder => (0xe1e1e6, 0x383838),
+        Tone::PickerSelected => (0xe8eafa, 0x3a3a3a),
+        Tone::Selected => (0xe8eafa, 0x292929),
+        Tone::SelectedHover => (0xdfe2f6, 0x333333),
+        Tone::TextSelection => (0xaebdf2, 0x5660c6),
+        Tone::Border => (0xe1e1e6, 0x3d3d3d),
+        Tone::QuoteBar => (0x686873, 0x6e6e6e),
+        Tone::MenuText => (0x24242b, 0xd5d5d5),
+        Tone::MenuBorder => (0xd1d1d6, 0x535353),
+        Tone::SettingsBorder => (0xe1e1e6, 0x4a4a4a),
         Tone::Text => (0x24242b, 0xffffff),
         Tone::Secondary => (0x585862, 0xc9c9c9),
         Tone::Muted => (0x686873, 0xb5b5b5),
@@ -271,7 +274,7 @@ pub fn ui_input(framed: bool) -> impl Fn(&Theme, text_input::Status) -> text_inp
         icon: tone(theme, Tone::Secondary),
         placeholder: tone(theme, Tone::Muted),
         value: tone(theme, Tone::Text),
-        selection: tone(theme, Tone::SelectedHover),
+        selection: tone(theme, Tone::TextSelection),
     }
 }
 
@@ -440,6 +443,22 @@ mod tests {
             assert!((a.max(b) + 0.05) / (a.min(b) + 0.05) >= 4.5);
         }
     }
+    #[test]
+    fn text_selection_is_visible_and_readable_in_both_themes() {
+        for mode in [Appearance::Light, Appearance::Dark] {
+            let theme = teams_theme(mode);
+            let selection = tone(&theme, Tone::TextSelection);
+            let text = tone(&theme, Tone::Text);
+            let surface = tone(&theme, Tone::Surface);
+            let text_contrast = (luminance(text).max(luminance(selection)) + 0.05)
+                / (luminance(text).min(luminance(selection)) + 0.05);
+            let surface_contrast = (luminance(selection).max(luminance(surface)) + 0.05)
+                / (luminance(selection).min(luminance(surface)) + 0.05);
+            assert!(text_contrast >= 4.5, "{mode:?} selection/text contrast {text_contrast}");
+            assert!(surface_contrast >= 1.7, "{mode:?} selection/surface contrast {surface_contrast}");
+        }
+    }
+
     #[test]
     fn dark_text_remains_readable_on_surfaces_and_own_messages() {
         let theme = teams_theme(Appearance::Dark);
