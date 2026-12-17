@@ -1809,6 +1809,15 @@ pub enum MessageImportance {
     Urgent,
 }
 
+/// Metadata for a voice/audio card attachment (`application/vnd.microsoft.card.audio`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MessageAudio {
+    pub duration_seconds: Option<u32>,
+    pub title: Option<String>,
+    /// Validated HTTPS AMS media URL, retained for a future player.
+    pub media_url: Option<String>,
+}
+
 /// A single message for TUI display.
 pub struct MessageInfo {
     /// Server message id; embedders match realtime edits by this.
@@ -1847,6 +1856,8 @@ pub struct MessageInfo {
     pub forwarded: Option<ForwardedMessageContext>,
     /// Files attached through the chat service's `properties.files` field.
     pub files: Vec<ChatFileRef>,
+    /// Voice/audio message card, when present. Playback is host-owned.
+    pub audio: Option<MessageAudio>,
     /// `properties.importance` or the top-level field. Unknown values stay normal.
     pub importance: MessageImportance,
     /// The service kept an edit marker (`skypeeditedid` or `edittime`).
@@ -3475,7 +3486,9 @@ fn project_messages(messages: &[NativeMessage]) -> Vec<MessageInfo> {
         let reactions = message_reactions(msg);
         let reaction_properties = message_reaction_properties(msg);
         let files = native_message_file_refs(msg, &id, &sender, &time);
-        if !keep_message(msgtype, &text, &content, forwarded.as_ref())
+        let audio = native_message_audio(msg);
+        if audio.is_none()
+            && !keep_message(msgtype, &text, &content, forwarded.as_ref())
             && (files.is_empty() || !message_type_kept(msgtype))
         { continue; }
         result.push(MessageInfo {
@@ -3494,6 +3507,7 @@ fn project_messages(messages: &[NativeMessage]) -> Vec<MessageInfo> {
             client_message_id: client_message_id_of(&msg.extra),
             forwarded,
             files,
+            audio,
             importance: message_importance(msg),
             edited: message_was_edited(msg),
             message_type: (!msgtype.is_empty()).then(|| msgtype.to_owned()),
@@ -3520,7 +3534,7 @@ fn thread_activity_kept(messagetype: &str) -> bool {
 }
 
 fn message_type_kept(messagetype: &str) -> bool {
-    if thread_activity_kept(messagetype) {
+    if thread_activity_kept(messagetype) || audio_message_type(messagetype) {
         return true;
     }
     if !messagetype.contains("Text") && !messagetype.contains("RichText") {
@@ -3530,6 +3544,138 @@ fn message_type_kept(messagetype: &str) -> bool {
         return false;
     }
     true
+}
+
+fn audio_message_type(messagetype: &str) -> bool {
+    let lower = messagetype.to_ascii_lowercase();
+    lower.contains("media_voice") || lower.contains("media_audio") || lower.contains("voice_message")
+}
+
+fn native_message_audio(message: &NativeMessage) -> Option<MessageAudio> {
+    let properties = message.properties.as_ref().map(|value| &value.extra);
+    for source in [
+        properties.and_then(|extra| extra.get("cards")),
+        properties.and_then(|extra| extra.get("attachments")),
+        message.extra.get("cards"),
+        message.extra.get("attachments"),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(audio) = audio_from_cards(source) {
+            return Some(audio);
+        }
+    }
+    audio_message_type(message.messagetype.as_deref().unwrap_or(""))
+        .then(MessageAudio::default)
+}
+
+fn audio_from_cards(source: &serde_json::Value) -> Option<MessageAudio> {
+    let parsed;
+    let value = match source {
+        serde_json::Value::String(raw) if raw.len() <= 256 * 1024 => {
+            parsed = serde_json::from_str::<serde_json::Value>(raw).ok()?;
+            &parsed
+        }
+        _ => source,
+    };
+    match value {
+        serde_json::Value::Array(items) => items.iter().take(8).find_map(|item| {
+            let card = match item {
+                serde_json::Value::Object(_) => item.clone(),
+                serde_json::Value::String(raw) if raw.len() <= 256 * 1024 => {
+                    serde_json::from_str::<serde_json::Value>(raw).ok()?
+                }
+                _ => return None,
+            };
+            parse_audio_card(&card)
+        }),
+        serde_json::Value::Object(_) => parse_audio_card(value),
+        _ => None,
+    }
+}
+
+fn parse_audio_card(card: &serde_json::Value) -> Option<MessageAudio> {
+    let kind = card.get("contentType").and_then(serde_json::Value::as_str)?;
+    if !kind.eq_ignore_ascii_case("application/vnd.microsoft.card.audio") {
+        return None;
+    }
+    let content = match card.get("content")? {
+        serde_json::Value::String(raw) if raw.len() <= 256 * 1024 => {
+            serde_json::from_str::<serde_json::Value>(raw).ok()?
+        }
+        value @ serde_json::Value::Object(_) => value.clone(),
+        _ => return Some(MessageAudio::default()),
+    };
+    let duration_seconds = content.get("duration").and_then(parse_audio_duration);
+    let title = content
+        .get("title")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|title| {
+            !title.is_empty() && title.len() <= 200 && !title.chars().any(char::is_control)
+        })
+        .map(str::to_owned);
+    let media_url = content
+        .get("media")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|media| media.iter().find_map(|entry| entry.get("url").and_then(serde_json::Value::as_str)))
+        .map(str::trim)
+        .filter(|url| {
+            url.starts_with("https://")
+                && url.len() <= 4096
+                && !url.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+        })
+        .map(str::to_owned);
+    Some(MessageAudio { duration_seconds, title, media_url })
+}
+
+fn parse_audio_duration(value: &serde_json::Value) -> Option<u32> {
+    if let Some(raw) = value.as_u64() {
+        let seconds = if raw > 86_400 { raw / 1000 } else { raw };
+        return u32::try_from(seconds.min(86_400)).ok();
+    }
+    let text = value.as_str()?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    if text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return text.parse::<u32>().ok().map(|seconds| seconds.min(86_400));
+    }
+    let upper = text.to_ascii_uppercase();
+    let rest = upper.strip_prefix('P')?;
+    let mut in_time = false;
+    let mut number = String::new();
+    let mut total = 0f64;
+    let mut parsed = false;
+    for ch in rest.chars() {
+        if ch.is_ascii_digit() || ch == '.' {
+            number.push(ch);
+            continue;
+        }
+        if ch == 'T' {
+            if !number.is_empty() {
+                return None;
+            }
+            in_time = true;
+            continue;
+        }
+        if number.is_empty() {
+            return None;
+        }
+        let value = number.parse::<f64>().ok()?;
+        number.clear();
+        let multiplier = match (ch, in_time) {
+            ('D', false) => 86_400.0,
+            ('H', true) => 3_600.0,
+            ('M', true) => 60.0,
+            ('S', true) => 1.0,
+            _ => return None,
+        };
+        total += value * multiplier;
+        parsed = true;
+    }
+    (parsed && number.is_empty()).then(|| total.round().clamp(0.0, 86_400.0) as u32)
 }
 
 fn keep_message(
@@ -5020,6 +5166,32 @@ src="x">"#
     }
 
     #[test]
+    fn voice_audio_card_is_kept_with_duration_and_validated_media_url() {
+        let raw = r#"{"id":"audio-1","messagetype":"RichText/Media_Voice","content":"","imdisplayname":"Ana","originalarrivaltime":"2026-12-17T10:00:00Z","properties":{"cards":"[{\"contentType\":\"application/vnd.microsoft.card.audio\",\"content\":{\"duration\":\"PT1M15S\",\"title\":\"Voice message\",\"media\":[{\"url\":\"https://eu-api.asm.skype.com/v1/objects/0-test/views/audio\"}]}}]"}}"#;
+        let message: NativeMessage = serde_json::from_str(raw).unwrap();
+        let rows = project_messages(&[message]);
+        assert_eq!(rows.len(), 1);
+        let audio = rows[0].audio.as_ref().expect("audio metadata");
+        assert_eq!(audio.duration_seconds, Some(75));
+        assert_eq!(audio.title.as_deref(), Some("Voice message"));
+        assert_eq!(
+            audio.media_url.as_deref(),
+            Some("https://eu-api.asm.skype.com/v1/objects/0-test/views/audio")
+        );
+        // A voice message with no parseable card still survives as unsupported media.
+        let bare: NativeMessage = serde_json::from_str(
+            r#"{"id":"audio-2","messagetype":"RichText/Media_Voice","content":"","imdisplayname":"Ana","originalarrivaltime":"2026-12-17T10:00:00Z"}"#,
+        )
+        .unwrap();
+        let rows = project_messages(&[bare]);
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].audio.is_some());
+        assert_eq!(parse_audio_duration(&serde_json::json!("PT13S")), Some(13));
+        assert_eq!(parse_audio_duration(&serde_json::json!("PT1H2M3S")), Some(3723));
+        assert_eq!(parse_audio_duration(&serde_json::json!("not a duration")), None);
+    }
+
+    #[test]
     fn card_payload_detection() {
         // Empty placeholder attachment (server holds the card): kept.
         assert!(has_card_payload(r#"<attachment id="abc123"></attachment>"#));
@@ -6373,6 +6545,7 @@ mod sendfix_tests {
             reaction_properties: None,
             mention_properties: None,
             card_wire_shape: None,
+            audio: None,
             id: id.into(),
             sender_mri: String::new(),
             application_id: None,

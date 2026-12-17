@@ -129,6 +129,7 @@ pub struct GraphMessage {
     pub forwarded: Option<ForwardedMessagePreview>,
     pub reactions: Vec<ost::api::ReactionCount>,
     pub files: Vec<ost::api::ChatFileRef>,
+    pub audio: Option<ost::api::MessageAudio>,
     pub importance: ost::api::MessageImportance,
     pub edited: bool,
     pub system_activity: Option<SystemActivity>,
@@ -1610,8 +1611,12 @@ fn message_from_native_with_authors(
     let quote_details = typed_quote.as_ref().map(|(context,_)|(context.author.clone(),context.preview.clone())).or_else(||quoted_parent
         .as_ref()
         .and_then(|_| quoted_reply_details(&message.raw)));
-    let mut current_rich = crate::message_body::Document::from_html_with_files(&raw_body, &message.files)
-        .filter(|document| !document.blocks.is_empty());
+    let mut current_rich = if raw_body.trim().is_empty() && message.files.is_empty() && message.audio.is_some() {
+        None
+    } else {
+        crate::message_body::Document::from_html_with_files(&raw_body, &message.files)
+            .filter(|document| !document.blocks.is_empty())
+    };
     if crate::live_trace::enabled() {
         let raw_has_table = raw_body.to_ascii_lowercase().contains("<table");
         let parsed_table_blocks = current_rich.as_ref().map_or(0, |document| {
@@ -1717,7 +1722,11 @@ fn message_from_native_with_authors(
             rich.as_ref().map(|doc| doc.clipboard_payload().text.trim().to_owned()).unwrap_or_default()
         } else if typed_quote.is_some() {
             quoted_plain.unwrap_or_default()
-        } else if message.content.is_empty() && images.is_empty() && forwarded.is_none() {
+        } else if message.content.is_empty()
+            && images.is_empty()
+            && forwarded.is_none()
+            && message.audio.is_none()
+        {
             "[Anexo]".into()
         } else {
             message.content
@@ -1732,6 +1741,7 @@ fn message_from_native_with_authors(
         forwarded,
         reactions: message.reaction_properties.as_ref().map(crate::reactions::from_properties).unwrap_or(message.reactions),
         files: message.files,
+        audio: message.audio,
         importance: message.importance,
         edited: message.edited,
         system_activity: None,
@@ -3310,12 +3320,46 @@ mod tests {
     }
 
     #[test]
+    fn voice_message_audio_is_preserved_without_fake_attachment_body() {
+        let message = ost::api::MessageInfo {
+            reaction_properties: None,
+            mention_properties: None,
+            card_wire_shape: None,
+            audio: Some(ost::api::MessageAudio {
+                duration_seconds: Some(13),
+                title: None,
+                media_url: Some("https://eu-api.asm.skype.com/v1/objects/0-test/views/audio".into()),
+            }),
+            id: "audio-1".into(),
+            sender_mri: "8:orgid:peer".into(),
+            application_id: None,
+            sender: "Ana".into(),
+            timestamp: "2026-12-17T10:00:00Z".into(),
+            content: String::new(),
+            raw: String::new(),
+            reactions: vec![],
+            reply_to: None,
+            client_message_id: None,
+            forwarded: None,
+            files: vec![],
+            importance: ost::api::MessageImportance::Normal,
+            edited: false,
+            message_type: Some("RichText/Media_Voice".into()),
+        };
+        let converted = message_from_native(message, "owner");
+        assert_eq!(converted.body, "");
+        assert!(converted.rich.is_none());
+        assert_eq!(converted.audio.and_then(|audio| audio.duration_seconds), Some(13));
+    }
+
+    #[test]
     fn bot_without_app_metadata_retains_a_downloadable_identity() {
         let bot = "11111111-1111-1111-1111-111111111111";
         let message = ost::api::MessageInfo {
             reaction_properties: None,
             mention_properties: None,
             card_wire_shape: None,
+            audio: None,
             id: "fixture".into(), sender_mri: format!("28:{bot}"), application_id: None,
             sender: "Application".into(), timestamp: String::new(), content: "hello".into(),
             raw: "hello".into(), reactions: vec![], reply_to: None, client_message_id: None,
@@ -3400,6 +3444,7 @@ mod tests {
             reaction_properties: None,
             mention_properties: None,
             card_wire_shape: None,
+            audio: None,
             id: "1".into(),
             sender_mri: "8:orgid:ME".into(),
             application_id: None,
@@ -3424,6 +3469,7 @@ mod tests {
             reaction_properties: None,
             mention_properties: None,
             card_wire_shape: None,
+            audio: None,
             id: "message-1".into(),
             sender_mri: "8:orgid:PEER".into(),
             application_id: None,
@@ -3463,6 +3509,7 @@ mod tests {
             reaction_properties: None,
             mention_properties: None,
             card_wire_shape: None,
+            audio: None,
             id: "forward-1".into(),
             sender_mri: "8:orgid:bbbbbbbb-1111-2222-3333-444444444444".into(),
             application_id: None,
@@ -3513,6 +3560,7 @@ mod tests {
             reaction_properties: None,
             mention_properties: None,
             card_wire_shape: None,
+            audio: None,
             id: "reply-2".into(),
             sender_mri: "8:orgid:ME".into(),
             application_id: None,
@@ -3554,6 +3602,7 @@ mod tests {
                 "<addmember><eventtime>1</eventtime><initiator>8:orgid:{initiator}</initiator><target>8:orgid:{target}</target></addmember>"
             ),
             card_wire_shape: None,
+            audio: None,
             reactions: vec![],
             reaction_properties: None,
             mention_properties: None,
@@ -3586,6 +3635,7 @@ mod tests {
                 "<topicupdate><eventtime>2</eventtime><initiator>8:orgid:{initiator}</initiator><value>Squad &amp; Ops</value></topicupdate>"
             ),
             card_wire_shape: None,
+            audio: None,
             reactions: vec![],
             reaction_properties: None,
             mention_properties: None,
