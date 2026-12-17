@@ -39,7 +39,7 @@ pub use calendar::{
     JoinIdResolve, JoinTarget, LobbyEvent, LobbyState, MeetingInfo, ResolvedJoinId,
 };
 pub use chat::{
-    ChatFilePreview, ChatFileRef, ChatInfo, ChatMemberInfo, ForwardedMessageContext, MessageImportance, MessageInfo, MessagesPage,
+    ChatFilePreview, ChatFileRef, ChatInfo, ChatMemberInfo, ForwardedMessageContext, MessageAudio, MessageImportance, MessageInfo, MessagesPage,
     REACTION_EMOJI, ReactionCount, Reactor, ReadReceipt, RosterSource,
 };
 pub use files::{FileVersion, SharedFile};

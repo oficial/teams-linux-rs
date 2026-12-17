@@ -9169,6 +9169,12 @@ impl TeamsApp {
                     ));
                 }
             }
+            if let Some(audio) = &message.audio {
+                body = body.push(audio_message_card(
+                    audio,
+                    (content_width - 20.0).clamp(100.0, 420.0),
+                ));
+            }
             for file in &message.files {
                 if images::file_preview_url(file).is_some_and(|url| message.images.iter().any(|image| image.url == url)) {
                     continue;
@@ -29415,6 +29421,60 @@ fn share_in_chat_overlay() -> Element<'static, AppMessage> {
     .into()
 }
 
+fn audio_duration_label(seconds: u32) -> String {
+    let hours = seconds / 3600;
+    let minutes = (seconds % 3600) / 60;
+    let secs = seconds % 60;
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{secs:02}")
+    } else {
+        format!("{minutes}:{secs:02}")
+    }
+}
+
+fn audio_message_card(audio: &ost::api::MessageAudio, width: f32) -> Element<'static, AppMessage> {
+    let title = audio
+        .title
+        .clone()
+        .filter(|title| !title.trim().is_empty())
+        .unwrap_or_else(|| tr("Voice message").to_owned());
+    let unsupported = tr("Audio playback is not supported in this client.");
+    let detail = if let Some(seconds) = audio.duration_seconds {
+        format!("{} · {}", audio_duration_label(seconds), unsupported)
+    } else {
+        unsupported.to_owned()
+    };
+    let content = row![
+        container(icon_tone(Icon::AudioWave, Tone::Accent, 22.0))
+            .width(38)
+            .height(38)
+            .center_x(38)
+            .center_y(38)
+            .style(ui_surface(Tone::Canvas, true, 19.0)),
+        column![
+            text(title).size(13).font(semibold()).style(ui_text(Tone::Text)),
+            text(detail).size(11).style(ui_text(Tone::Secondary)),
+        ]
+        .spacing(2)
+        .width(Fill),
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center)
+    .width(Fill);
+    container(content)
+        .padding([8, 10])
+        .width(width)
+        .style(|theme| {
+            let mut style = ui_surface(Tone::Canvas, true, 8.0)(theme);
+            style.border = Border::default()
+                .rounded(8.0)
+                .width(1.0)
+                .color(tone(theme, Tone::Border));
+            style
+        })
+        .into()
+}
+
 fn file_kind_mark(name: &str) -> Element<'static, AppMessage> {
     let extension = name
         .rsplit_once('.')
@@ -30592,6 +30652,31 @@ fn empty_composer_block_shell(state: &TeamsApp) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn voice_message_card_renders_unsupported_indicator_with_duration() {
+        assert_eq!(audio_duration_label(13), "0:13");
+        assert_eq!(audio_duration_label(75), "1:15");
+        assert_eq!(audio_duration_label(3_661), "1:01:01");
+        let audio = ost::api::MessageAudio {
+            duration_seconds: Some(75),
+            title: None,
+            media_url: None,
+        };
+        let mut card = audio_message_card(&audio, 360.0);
+        let renderer = chat_render_tests::headless_renderer();
+        let mut tree = iced::advanced::widget::Tree::new(card.as_widget());
+        let node = card.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &iced::advanced::layout::Limits::new(
+                iced::Size::ZERO,
+                iced::Size::new(500.0, 200.0),
+            ),
+        );
+        assert!(node.size().width <= 360.01);
+        assert!(node.size().height > 0.0);
+    }
 
     #[test]
     fn file_attachment_card_opens_from_both_ends_without_overflowing() {
