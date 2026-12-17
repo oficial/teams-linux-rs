@@ -18,6 +18,7 @@ mod meeting;
 mod modal_gate;
 mod frame_pool;
 mod video;
+mod voice_audio;
 mod camera_codec;
 mod call_video;
 #[cfg(feature = "libwebrtc-av")]
@@ -1197,6 +1198,8 @@ enum AppMessage {
     OpenDeviceLogin,
     CopyDeviceCode,
     CopyVersionInfo,
+    PlayVoiceMessage(String, String),
+    VoiceMessagePlayed(String, Result<(), String>),
     BrowserAuthenticationComplete(Result<auth::BrowserSignInOutcome, String>),
     AuthenticationComplete(Result<TeamsSession, String>),
     ChatsLoaded(Result<LoadedChats, String>),
@@ -2759,6 +2762,8 @@ struct TeamsApp {
     audio_wizard_action_attempted: bool,
     audio_wizard_action_ready: bool,
     audio_mic_level_dbfs: Option<f32>,
+    audio_playback_busy: Option<String>,
+    audio_playback_errors: HashMap<String, String>,
     show_conversation_list: bool,
     closing_window: bool,
     main_window: Option<iced::window::Id>,
@@ -6745,6 +6750,8 @@ impl TeamsApp {
             audio_wizard_action_attempted: false,
             audio_wizard_action_ready: false,
             audio_mic_level_dbfs: None,
+            audio_playback_busy: None,
+            audio_playback_errors: HashMap::new(),
             show_conversation_list: false,
             closing_window: false,
             main_window: None,
@@ -9170,9 +9177,14 @@ impl TeamsApp {
                 }
             }
             if let Some(audio) = &message.audio {
+                let busy = self.audio_playback_busy.as_deref() == Some(message.id.as_str());
+                let error = self.audio_playback_errors.get(&message.id).map(String::as_str);
                 body = body.push(audio_message_card(
+                    &message.id,
                     audio,
                     (content_width - 20.0).clamp(100.0, 420.0),
+                    busy,
+                    error,
                 ));
             }
             for file in &message.files {
@@ -17831,6 +17843,38 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
         AppMessage::CopyVersionInfo => {
             state.version_info_copied = true;
             copy_plain_text_task(version::current().copy_text())
+        }
+        AppMessage::PlayVoiceMessage(message_id, media_url) => {
+            if state.audio_playback_busy.is_some() {
+                return Task::none();
+            }
+            let Some(session) = state.session.clone().filter(|_| !state.demo_mode) else {
+                state.audio_playback_errors.insert(
+                    message_id,
+                    tr("Sign in to play voice messages.").to_owned(),
+                );
+                return Task::none();
+            };
+            state.audio_playback_errors.remove(&message_id);
+            state.audio_playback_busy = Some(message_id.clone());
+            Task::perform(
+                background::run(move || voice_audio::play_voice_message(session, &media_url)),
+                move |result| AppMessage::VoiceMessagePlayed(message_id.clone(), result),
+            )
+        }
+        AppMessage::VoiceMessagePlayed(message_id, result) => {
+            if state.audio_playback_busy.as_deref() == Some(message_id.as_str()) {
+                state.audio_playback_busy = None;
+            }
+            match result {
+                Ok(()) => {
+                    state.audio_playback_errors.remove(&message_id);
+                }
+                Err(error) => {
+                    state.audio_playback_errors.insert(message_id, error);
+                }
+            }
+            Task::none()
         }
         AppMessage::CopyComposerSelection => {
             let Some(selected) = state.composer_content.selection().filter(|text| !text.is_empty()) else {
@@ -27155,6 +27199,8 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             }
             state.stop_trouter();
             state.cancel_audio_test();
+            state.audio_playback_busy = None;
+            state.audio_playback_errors.clear();
             drop(update_inner(state, AppMessage::SearchChanged(String::new())));
             state.chat_list_search = None;
             state.global_message_search_restricted = false;
@@ -29432,35 +29478,88 @@ fn audio_duration_label(seconds: u32) -> String {
     }
 }
 
-fn audio_message_card(audio: &ost::api::MessageAudio, width: f32) -> Element<'static, AppMessage> {
+fn audio_message_card(
+    message_id: &str,
+    audio: &ost::api::MessageAudio,
+    width: f32,
+    busy: bool,
+    error: Option<&str>,
+) -> Element<'static, AppMessage> {
     let title = audio
         .title
         .clone()
         .filter(|title| !title.trim().is_empty())
         .unwrap_or_else(|| tr("Voice message").to_owned());
-    let unsupported = tr("Audio playback is not supported in this client.");
-    let detail = if let Some(seconds) = audio.duration_seconds {
-        format!("{} · {}", audio_duration_label(seconds), unsupported)
-    } else {
-        unsupported.to_owned()
+    let playable = audio
+        .media_url
+        .as_deref()
+        .filter(|url| voice_audio::valid_audio_url(url))
+        .map(str::to_owned);
+    let detail = match (audio.duration_seconds, playable.is_some()) {
+        (Some(seconds), true) => format!(
+            "{} · {}",
+            audio_duration_label(seconds),
+            tr("Opens in the system audio player.")
+        ),
+        (None, true) => tr("Opens in the system audio player.").to_owned(),
+        (Some(seconds), false) => format!(
+            "{} · {}",
+            audio_duration_label(seconds),
+            tr("Audio playback is not supported in this client.")
+        ),
+        (None, false) => tr("Audio playback is not supported in this client.").to_owned(),
     };
-    let content = row![
+    let mut details = column![
+        text(title).size(13).font(semibold()).style(ui_text(Tone::Text)),
+        text(detail).size(11).style(ui_text(Tone::Secondary)),
+    ]
+    .spacing(2)
+    .width(Fill);
+    if let Some(error) = error {
+        details = details.push(
+            text(error.to_owned())
+                .size(11)
+                .style(ui_text(Tone::Danger)),
+        );
+    }
+    let action: Option<Element<'static, AppMessage>> = if busy {
+        Some(
+            row![
+                spinner(16.0).style(|theme: &iced::Theme, _| iced::widget::svg::Style {
+                    color: Some(tone(theme, Tone::Secondary)),
+                }),
+                text(tr("Opening audio…")).size(11).style(ui_text(Tone::Secondary)),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .into(),
+        )
+    } else if let Some(url) = playable {
+        Some(
+            button(text(tr("Play")).size(12))
+                .padding([5, 10])
+                .on_press(AppMessage::PlayVoiceMessage(message_id.to_owned(), url))
+                .style(ui_button(Tone::Primary, Tone::Primary, Tone::OnPrimary, 4.0))
+                .into(),
+        )
+    } else {
+        None
+    };
+    let mut content = row![
         container(icon_tone(Icon::AudioWave, Tone::Accent, 22.0))
             .width(38)
             .height(38)
             .center_x(38)
             .center_y(38)
             .style(ui_surface(Tone::Canvas, true, 19.0)),
-        column![
-            text(title).size(13).font(semibold()).style(ui_text(Tone::Text)),
-            text(detail).size(11).style(ui_text(Tone::Secondary)),
-        ]
-        .spacing(2)
-        .width(Fill),
+        details,
     ]
     .spacing(10)
     .align_y(Alignment::Center)
     .width(Fill);
+    if let Some(action) = action {
+        content = content.push(action);
+    }
     container(content)
         .padding([8, 10])
         .width(width)
@@ -30654,6 +30753,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn playing_audio_without_a_session_reports_error_instead_of_spawning() {
+        let mut state = TeamsApp::from_client_id(String::new());
+        state.demo_mode = true;
+        let _ = update_inner(
+            &mut state,
+            AppMessage::PlayVoiceMessage(
+                "audio-1".into(),
+                "https://api.asm.skype.com/v1/objects/0-test/views/audio".into(),
+            ),
+        );
+        assert!(state.audio_playback_busy.is_none());
+        assert!(state.audio_playback_errors.contains_key("audio-1"));
+    }
+
+    #[test]
     fn voice_message_card_renders_unsupported_indicator_with_duration() {
         assert_eq!(audio_duration_label(13), "0:13");
         assert_eq!(audio_duration_label(75), "1:15");
@@ -30663,7 +30777,7 @@ mod tests {
             title: None,
             media_url: None,
         };
-        let mut card = audio_message_card(&audio, 360.0);
+        let mut card = audio_message_card("audio-1", &audio, 360.0, false, None);
         let renderer = chat_render_tests::headless_renderer();
         let mut tree = iced::advanced::widget::Tree::new(card.as_widget());
         let node = card.as_widget_mut().layout(

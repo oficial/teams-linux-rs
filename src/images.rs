@@ -1640,7 +1640,7 @@ pub fn valid_media_url(value: &str) -> bool {
     is_teams_media_url(&url)
 }
 
-fn is_teams_media_url(url: &url::Url) -> bool {
+pub(crate) fn is_teams_media_url(url: &url::Url) -> bool {
     let host = url.host_str().unwrap_or("");
     url.scheme() == "https"
         && url.username().is_empty()
@@ -1710,7 +1710,7 @@ where
     }
 }
 
-fn get_with_fresh_retry(
+pub(crate) fn get_with_fresh_retry(
     url: &str,
     authorization: Option<&str>,
     headers: &[(&str, &str)],

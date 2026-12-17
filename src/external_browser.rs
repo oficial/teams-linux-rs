@@ -10,6 +10,7 @@
 //! transient `systemd-run --user` unit before falling back to `webbrowser`.
 
 use crate::i18n::tr;
+use std::path::Path;
 use std::time::Duration;
 
 const MAX_URL_BYTES: usize = 8 * 1024;
@@ -47,6 +48,81 @@ pub fn open(raw: &str) -> Result<(), String> {
 
     webbrowser::open(url_str)
         .map_err(|_| tr("Could not open the link in your browser.").to_owned())
+}
+
+/// Open a local regular file with the desktop's default handler outside the
+/// Teams process scope. The path is passed as a direct argument (never a shell).
+pub fn open_file(path: &Path) -> Result<(), String> {
+    let valid = path.is_absolute()
+        && path
+            .symlink_metadata()
+            .is_ok_and(|metadata| metadata.file_type().is_file() && metadata.len() > 0);
+    if !valid {
+        return Err(tr("Could not open the audio in an external player.").to_owned());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if open_file_via_portal(path).is_ok() {
+            return Ok(());
+        }
+        if open_file_via_systemd_run(path).is_ok() {
+            return Ok(());
+        }
+    }
+    use std::process::{Command, Stdio};
+    match Command::new("xdg-open")
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+    {
+        Ok(status) if status.success() => Ok(()),
+        _ => Err(tr("Could not open the audio in an external player.").to_owned()),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn open_file_via_portal(path: &Path) -> Result<(), ()> {
+    let file = std::fs::File::open(path).map_err(|_| ())?;
+    let runtime = portal_runtime().ok_or(())?;
+    runtime.block_on(async move {
+        let request = tokio::time::timeout(
+            PORTAL_TIMEOUT,
+            ashpd::desktop::open_uri::OpenFileRequest::default()
+                .writeable(false)
+                .send_file(&file),
+        )
+        .await
+        .map_err(|_| ())?
+        .map_err(|_| ())?;
+        request.response().map_err(|_| ())
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn open_file_via_systemd_run(path: &Path) -> Result<(), ()> {
+    use std::process::{Command, Stdio};
+    let status = Command::new("systemd-run")
+        .args([
+            "--user",
+            "--collect",
+            "--no-block",
+            "--quiet",
+            "--",
+            "xdg-open",
+        ])
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|_| ())?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(())
+    }
 }
 
 #[cfg(target_os = "linux")]
