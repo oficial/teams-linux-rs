@@ -1406,6 +1406,79 @@ fn choose_attachment_paths_with_zenity() -> Result<Vec<std::path::PathBuf>, Stri
     }
 }
 
+/// Open the system file chooser for one local file with a custom title.
+pub fn choose_file_with_title(
+    title: &str,
+    accept_label: &str,
+) -> Result<Option<std::path::PathBuf>, String> {
+    let portal: Result<Option<std::path::PathBuf>, String> =
+        crate::external_browser::portal_runtime()
+            .ok_or_else(|| "Não foi possível iniciar o seletor de arquivos.".to_owned())?
+            .block_on(async move {
+                use ashpd::desktop::{ResponseError, file_chooser::SelectedFiles};
+
+                let request = SelectedFiles::open_file()
+                    .title(title)
+                    .accept_label(accept_label)
+                    .multiple(false)
+                    .modal(true)
+                    .send()
+                    .await
+                    .map_err(|_| "O seletor do sistema não está disponível.".to_owned())?;
+                let selected = match request.response() {
+                    Ok(selected) => selected,
+                    Err(ashpd::Error::Response(ResponseError::Cancelled)) => return Ok(None),
+                    Err(_) => {
+                        return Err("Não foi possível concluir a seleção do arquivo.".into());
+                    }
+                };
+                let Some(uri) = selected.uris().first() else {
+                    return Ok(None);
+                };
+                let path = uri
+                    .to_file_path()
+                    .map_err(|_| "O seletor retornou um arquivo local inválido.".to_owned())?;
+                Ok(Some(path))
+            });
+
+    match portal {
+        Ok(selection) => Ok(selection),
+        Err(_) => choose_file_with_title_with_zenity(title, accept_label),
+    }
+}
+
+fn choose_file_with_title_with_zenity(
+    title: &str,
+    accept_label: &str,
+) -> Result<Option<std::path::PathBuf>, String> {
+    let zenity_title = format!("--title={title}");
+    let zenity_ok = format!("--ok-label={accept_label}");
+    match std::process::Command::new("zenity")
+        .args(["--file-selection", &zenity_title, &zenity_ok])
+        .output()
+    {
+        Ok(output) if output.status.success() => {
+            Ok(parse_newline_separated_paths(&output.stdout).into_iter().next())
+        }
+        Ok(output) if output.status.code() == Some(1) => Ok(None),
+        Ok(_) => Err("O seletor de arquivos do sistema falhou.".into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            match std::process::Command::new("kdialog")
+                .args(["--getopenfilename", "", "*", "--title", title])
+                .output()
+            {
+                Ok(output) if output.status.success() => {
+                    Ok(parse_newline_separated_paths(&output.stdout).into_iter().next())
+                }
+                Ok(output) if output.status.code() == Some(1) => Ok(None),
+                Ok(_) => Err("O seletor de arquivos do sistema falhou.".into()),
+                Err(_) => Err("Instale um portal de arquivos, zenity ou kdialog.".into()),
+            }
+        }
+        Err(_) => Err("Não foi possível abrir o seletor de arquivos do sistema.".into()),
+    }
+}
+
 pub fn demo_image() -> StagedImage {
     let pixels = image_codec::RgbImage::from_fn(1280, 720, |x, y| {
         image_codec::Rgb(if y < 56 {

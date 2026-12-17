@@ -10,6 +10,7 @@ mod avatars;
 mod avatar_assets;
 mod background;
 mod background_blur;
+mod background_image;
 mod calendar;
 mod calendar_ui;
 mod calendar_transport;
@@ -1000,6 +1001,10 @@ enum AppMessage {
     MeetingCamerasLoaded(u64, u64, Result<Vec<video::CameraDevice>, String>),
     SelectMeetingCamera(video::CameraDevice),
     SelectBackgroundBlur(background_blur::BackgroundBlur),
+    ChooseBackgroundImage,
+    BackgroundImagePicked(Result<Option<background_image::PickedBackground>, String>),
+    BackgroundImageLoaded(String, Result<background_image::BackgroundImage, String>),
+    RemoveBackgroundImage,
     RefreshMeetingCameras,
     ToggleMeetingCamera,
     MeetingCameraReady(u64, u64, u64, Result<video::Preview, String>),
@@ -2725,6 +2730,9 @@ struct TeamsApp {
     chat_list_height: f32,
     preferences: Preferences,
     blur_control: background_blur::BlurControl,
+    background_image: Option<std::sync::Arc<background_image::BackgroundImage>>,
+    background_image_loading: bool,
+    background_image_error: Option<String>,
     settings_open: bool,
     settings_page: settings::Page,
     settings_query: String,
@@ -5809,6 +5817,26 @@ impl TeamsApp {
         Task::none()
     }
 
+    fn set_background_image(
+        &mut self,
+        image: Option<std::sync::Arc<background_image::BackgroundImage>>,
+    ) {
+        self.background_image = image.clone();
+        self.blur_control.set_image(image.clone());
+        if let Some(call) = &self.native_call {
+            call.set_background_image(image);
+        }
+        self.background_image_error = None;
+    }
+
+    fn apply_background_mode(&mut self, mode: background_blur::BackgroundBlur) {
+        self.preferences.background_blur = mode;
+        self.blur_control.set_mode(mode);
+        if let Some(call) = &self.native_call {
+            call.set_background_blur(mode);
+        }
+    }
+
     fn save_preferences(&mut self) -> Task<AppMessage> {
         if self.demo_mode {
             return Task::none();
@@ -5845,6 +5873,21 @@ impl TeamsApp {
         } else {
             Task::none()
         };
+        // Decode the persisted local background off the UI thread; boot never
+        // waits for image I/O.
+        let background_task = if !state.demo_mode
+            && let Some(id) = state.preferences.background_image.clone()
+        {
+            state.background_image_loading = true;
+            let job_id = id.clone();
+            Task::perform(
+                background::run(move || background_image::load_stored(&job_id)),
+                move |result| AppMessage::BackgroundImageLoaded(id.clone(), result),
+            )
+        } else {
+            Task::none()
+        };
+        let task = Task::batch([task, background_task]);
         if state.demo_mode && std::env::args().any(|arg| arg == "--startup-demo") {
             state.startup_loading = true;
             state.restoring_session = true;
@@ -6672,6 +6715,9 @@ impl TeamsApp {
             chat_list_height: 720.0,
             preferences,
             blur_control,
+            background_image: None,
+            background_image_loading: false,
+            background_image_error: None,
             settings_open: demo_mode && std::env::args().any(|a| a == "--settings-demo"),
             settings_page: if demo_mode { settings::Page::demo() } else { settings::Page::default() },
             settings_query: String::new(),
@@ -15543,6 +15589,7 @@ fn update_impl(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
         | AppMessage::MessageEditAction(_) | AppMessage::MessageEditTextChanged(_) | AppMessage::ToggleEditFormatting | AppMessage::ApplyEditMark(_)
         | AppMessage::MeetingCameraTick | AppMessage::StartupPulse | AppMessage::PerformancePulse | AppMessage::DraftChanged(_) | AppMessage::DraftAction(_) | AppMessage::UndoDraft | AppMessage::RedoDraft
         | AppMessage::NativeCallPulse(..) | AppMessage::NativeCallMute(_) | AppMessage::NativeCallVolume(_) | AppMessage::ToggleNativeCamera | AppMessage::RetryNativeCamera | AppMessage::SelectBackgroundBlur(_)
+        | AppMessage::ChooseBackgroundImage | AppMessage::BackgroundImagePicked(_) | AppMessage::BackgroundImageLoaded(..) | AppMessage::RemoveBackgroundImage
         | AppMessage::ToggleCallPanel(_) | AppMessage::CloseCallPanel | AppMessage::MeetingParticipantSearch(_)
         | AppMessage::CallParticipantTileEntered(..) | AppMessage::CallParticipantTileExited(_)
         | AppMessage::CallParticipantCardEntered | AppMessage::CallParticipantCardExited
@@ -18657,6 +18704,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                     Ok(mut client) => {
                         client.set_muted(false);
                         client.set_background_blur(state.preferences.background_blur);
+                        client.set_background_image(state.background_image.clone());
                         state.native_call_snapshot = Some(client.snapshot());
                         state.native_call = Some(client);
                         Task::batch([open_task, native_call_watch(state), focus_call_window(state)])
@@ -18710,6 +18758,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                     Ok(mut client) => {
                         client.set_muted(false);
                         client.set_background_blur(state.preferences.background_blur);
+                        client.set_background_image(state.background_image.clone());
                         state.native_call_snapshot = Some(client.snapshot());
                         state.native_call = Some(client);
                         Task::batch([open_task, native_call_watch(state), focus_call_window(state)])
@@ -20762,6 +20811,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             state.save_preferences()
         }
         AppMessage::ResetReading => {
+            let previous_image = state.preferences.background_image.take();
             state.preferences = Preferences {
                 alerts: state.preferences.alerts,
                 language: state.preferences.language,
@@ -20774,6 +20824,12 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                 audio_output: state.preferences.audio_output.clone(),
                 ..Default::default()
             };
+            if let Some(id) = previous_image {
+                background_image::remove_stored(&id);
+            }
+            state.background_image_loading = false;
+            state.set_background_image(None);
+            state.apply_background_mode(background_blur::BackgroundBlur::Off);
             state.save_preferences()
         }
         AppMessage::SavePreferences => state.save_preferences(),
@@ -22821,6 +22877,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                     if join.no_audio {
                         client.set_speaker_volume(0);
                     }
+                    client.set_background_image(state.background_image.clone());
                     state.native_call_snapshot=Some(client.snapshot());state.native_call=Some(client);
                     Task::batch([native_call_watch(state), focus_call_window(state)])
                 },
@@ -22993,10 +23050,84 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             Task::none()
         }
         AppMessage::SelectBackgroundBlur(mode) => {
-            state.preferences.background_blur = mode;
-            state.blur_control.set_mode(mode);
-            if let Some(call) = &state.native_call {
-                call.set_background_blur(mode);
+            if mode.is_image() && state.background_image.is_none() {
+                return update_inner(state, AppMessage::ChooseBackgroundImage);
+            }
+            state.apply_background_mode(mode);
+            state.save_preferences()
+        }
+        AppMessage::ChooseBackgroundImage => {
+            if state.background_image_loading {
+                return Task::none();
+            }
+            state.background_image_loading = true;
+            state.background_image_error = None;
+            Task::perform(
+                background::run(background_image::pick_and_import),
+                AppMessage::BackgroundImagePicked,
+            )
+        }
+        AppMessage::BackgroundImagePicked(result) => {
+            state.background_image_loading = false;
+            match result {
+                Ok(Some(picked)) => {
+                    let previous = state.preferences.background_image.take();
+                    if previous.as_deref() != Some(picked.stored.as_str())
+                        && let Some(previous) = previous
+                    {
+                        background_image::remove_stored(&previous);
+                    }
+                    state.preferences.background_image = Some(picked.stored);
+                    state.preferences.background_image_name = Some(picked.name);
+                    state.set_background_image(Some(std::sync::Arc::new(picked.image)));
+                    state.apply_background_mode(background_blur::BackgroundBlur::Image);
+                    state.save_preferences()
+                }
+                Ok(None) => Task::none(),
+                Err(error) => {
+                    state.background_image_error = Some(error);
+                    Task::none()
+                }
+            }
+        }
+        AppMessage::BackgroundImageLoaded(id, result) => {
+            if state.preferences.background_image.as_deref() != Some(id.as_str()) {
+                return Task::none();
+            }
+            state.background_image_loading = false;
+            match result {
+                Ok(image) => {
+                    state.set_background_image(Some(std::sync::Arc::new(image)));
+                    Task::none()
+                }
+                Err(_) => {
+                    state.preferences.background_image = None;
+                    state.preferences.background_image_name = None;
+                    if let Some(call) = &state.native_call {
+                        call.set_background_image(None);
+                    }
+                    state.set_background_image(None);
+                    if state.preferences.background_blur.is_image() {
+                        state.apply_background_mode(background_blur::BackgroundBlur::Off);
+                    }
+                    state.background_image_error = Some(
+                        tr("The background image could not be loaded, so the background is off.")
+                            .into(),
+                    );
+                    background_image::remove_stored(&id);
+                    state.save_preferences()
+                }
+            }
+        }
+        AppMessage::RemoveBackgroundImage => {
+            state.background_image_loading = false;
+            if let Some(id) = state.preferences.background_image.take() {
+                background_image::remove_stored(&id);
+            }
+            state.preferences.background_image_name = None;
+            state.set_background_image(None);
+            if state.preferences.background_blur.is_image() {
+                state.apply_background_mode(background_blur::BackgroundBlur::Off);
             }
             state.save_preferences()
         }
@@ -31272,6 +31403,64 @@ mod tests {
         );
         drop(update(&mut state, AppMessage::DraftChanged("oi".into())));
         assert!(state.read_frontiers.contains_key(&chat_id));
+    }
+
+    #[test]
+    fn missing_background_image_falls_back_to_off_and_explains() {
+        let mut state = TeamsApp::from_client_id(String::new());
+        state.demo_mode = true;
+        state.preferences.background_blur = background_blur::BackgroundBlur::Image;
+        state.preferences.background_image = Some("missing-abc.png".into());
+        state.preferences.background_image_name = Some("Fundo.png".into());
+        state.blur_control.set_mode(background_blur::BackgroundBlur::Image);
+        state.background_image_loading = true;
+        let _ = update_inner(
+            &mut state,
+            AppMessage::BackgroundImageLoaded(
+                "missing-abc.png".into(),
+                Err("nao foi possivel carregar".into()),
+            ),
+        );
+        assert_eq!(
+            state.preferences.background_blur,
+            background_blur::BackgroundBlur::Off
+        );
+        assert_eq!(state.preferences.background_image, None);
+        assert_eq!(state.preferences.background_image_name, None);
+        assert_eq!(state.blur_control.mode(), background_blur::BackgroundBlur::Off);
+        assert!(state.blur_control.image().is_none());
+        assert!(state.background_image.is_none());
+        assert!(!state.background_image_loading);
+        assert!(state.background_image_error.is_some());
+    }
+
+    #[test]
+    fn restored_background_image_reaches_the_preview_control() {
+        let mut state = TeamsApp::from_client_id(String::new());
+        state.demo_mode = true;
+        state.preferences.background_blur = background_blur::BackgroundBlur::Image;
+        state.preferences.background_image = Some("abc123.png".into());
+        state.blur_control.set_mode(background_blur::BackgroundBlur::Image);
+        state.background_image_loading = true;
+        let image = background_image::BackgroundImage {
+            id: 42,
+            width: background_image::IMAGE_WIDTH,
+            height: background_image::IMAGE_HEIGHT,
+            rgba: std::sync::Arc::from(vec![0u8; (background_image::IMAGE_WIDTH * background_image::IMAGE_HEIGHT * 4) as usize].into_boxed_slice()),
+            thumbnail: iced::widget::image::Handle::from_rgba(1, 1, vec![0; 4]),
+        };
+        let _ = update_inner(
+            &mut state,
+            AppMessage::BackgroundImageLoaded("abc123.png".into(), Ok(image)),
+        );
+        assert!(state.background_image.is_some());
+        assert_eq!(state.blur_control.image().map(|image| image.id), Some(42));
+        assert_eq!(
+            state.preferences.background_blur,
+            background_blur::BackgroundBlur::Image
+        );
+        assert!(state.background_image_error.is_none());
+        assert!(!state.background_image_loading);
     }
 
     #[test]
