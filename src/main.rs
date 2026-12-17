@@ -76,6 +76,7 @@ mod composer_ui;
 mod composer_decorations;
 mod composer_frame;
 mod i18n;
+mod version;
 mod emoji;
 mod emoji_picker;
 mod external_browser;
@@ -189,6 +190,10 @@ fn reading_preferences(demo_mode: bool) -> Preferences {
 }
 
 fn main() -> iced::Result {
+    if std::env::args().skip(1).any(|arg| arg == "--version" || arg == "-V") {
+        println!("{}", version::current().cli_line());
+        return Ok(());
+    }
     // Keep multi-megabyte video buffers out of per-thread malloc arenas.
     // Explicit thresholds also disable glibc's dynamic threshold growth.
     #[cfg(target_os = "linux")]
@@ -1081,6 +1086,7 @@ enum AppMessage {
     DeviceCodeStarted(Result<(auth::DeviceCodeFlow, auth::DeviceCodeInfo), String>),
     OpenDeviceLogin,
     CopyDeviceCode,
+    CopyVersionInfo,
     BrowserAuthenticationComplete(Result<auth::BrowserSignInOutcome, String>),
     AuthenticationComplete(Result<TeamsSession, String>),
     ChatsLoaded(Result<LoadedChats, String>),
@@ -2290,6 +2296,7 @@ struct TeamsApp {
     settings_open: bool,
     settings_page: settings::Page,
     settings_query: String,
+    version_info_copied: bool,
     settings_error: String,
     preferences_saving: bool,
     preferences_pending: bool,
@@ -5966,6 +5973,7 @@ impl TeamsApp {
             settings_open: demo_mode && std::env::args().any(|a| a == "--settings-demo"),
             settings_page: if demo_mode { settings::Page::demo() } else { settings::Page::default() },
             settings_query: String::new(),
+            version_info_copied: false,
             settings_error: String::new(),
             preferences_saving: false,
             preferences_pending: false,
@@ -7561,6 +7569,12 @@ impl TeamsApp {
                 .style(panel_style(rgb(0xfdf3f4), rgb(0xf1c7cb), 4.0)),
             );
         }
+
+        content = content.push(
+            text(version::current().ui_line())
+                .size(11)
+                .style(text_style(rgb(0x737373))),
+        );
 
         let card = container(content)
             .width(Fill)
@@ -15044,6 +15058,10 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             }
             copy_plain_text_task(value)
         }
+        AppMessage::CopyVersionInfo => {
+            state.version_info_copied = true;
+            copy_plain_text_task(version::current().copy_text())
+        }
         AppMessage::CopyComposerSelection => {
             let Some(selected) = state.composer_content.selection().filter(|text| !text.is_empty()) else {
                 return Task::none();
@@ -17165,6 +17183,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             state.profile_menu_open = false;
             state.profile_presence_open = false;
             state.settings_open = true;
+            state.version_info_copied = false;
             refresh_audio_devices(state)
         }
         AppMessage::SelectSettingsPage(page) => {
@@ -17176,6 +17195,9 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                 state.audio_wizard_action_ready = false;
             }
             state.settings_page = page;
+            if page != settings::Page::About {
+                state.version_info_copied = false;
+            }
             iced::widget::operation::snap_to("settings-content", scrollable::RelativeOffset::START)
         }
         AppMessage::SettingsSearchChanged(query) => {
@@ -17299,6 +17321,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
         }
         AppMessage::CloseSettings => {
             state.cancel_audio_test();
+            state.version_info_copied = false;
             state.settings_open = false;
             state.audio_wizard_step = None;
             state.audio_wizard_action_attempted = false;
@@ -26450,6 +26473,24 @@ mod tests {
     }
 
     #[test]
+    fn about_page_copies_build_identity_and_resets_feedback_on_navigation() {
+        let mut state = TeamsApp::from_client_id(String::new());
+        state.demo_mode = true;
+        state.settings_open = true;
+        state.settings_page = settings::Page::About;
+        let _ = update(&mut state, AppMessage::CopyVersionInfo);
+        assert!(state.version_info_copied);
+        let _ = update(&mut state, AppMessage::SelectSettingsPage(settings::Page::Appearance));
+        assert!(!state.version_info_copied);
+        state.settings_page = settings::Page::About;
+        let _ = update(&mut state, AppMessage::CopyVersionInfo);
+        assert!(state.version_info_copied);
+        let _ = update(&mut state, AppMessage::CloseSettings);
+        assert!(!state.settings_open);
+        assert!(!state.version_info_copied);
+    }
+
+    #[test]
     fn settings_pages_and_local_choices_preserve_drafts_and_never_start_audio() {
         let mut state = TeamsApp::from_client_id(String::new());
         state.load_demo_data();
@@ -26461,6 +26502,7 @@ mod tests {
             assert_eq!(state.settings_page, page);
             assert!(state.audio_test_busy.is_none());
         }
+        let _ = update(&mut state, AppMessage::SelectSettingsPage(settings::Page::Devices));
         let cancellation = audio::AudioCancellation::new();
         state.audio_test_cancellation = Some(cancellation.clone());
         state.audio_wizard_step = Some(AudioWizardStep::Microphone);
