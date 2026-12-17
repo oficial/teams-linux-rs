@@ -14,7 +14,8 @@ struct ImgParams {
     radius: u32,
     // 0 = first frame (no temporal blend), 1 = blend with previous mask
     has_prev: u32,
-    _pad0: u32,
+    // 0 = Gaussian blur of camera background, 1 = supplied background image
+    bg_mode: u32,
     _pad1: u32,
 };
 
@@ -26,6 +27,7 @@ struct ImgParams {
 @group(0) @binding(5) var<storage, read_write> mask_prev: array<f32>;
 @group(0) @binding(6) var<storage, read_write> nn_arena: array<f32>;
 @group(0) @binding(7) var<uniform> p: ImgParams;
+@group(0) @binding(8) var<storage, read> bg_rgba: array<u32>;
 
 fn unpack_rgb(packed: u32) -> vec3<f32> {
     let r = f32(packed & 255u) * (1.0 / 255.0);
@@ -258,8 +260,11 @@ fn img_composite(@builtin(global_invocation_id) gid: vec3<u32>) {
     let v = (f32(py) + 0.5) / f32(p.frame_h);
 
     let sharp = unpack_rgb(src_rgba[idx]);
-    let blurred = sample_blur_bilinear(u, v);
+    var background = sample_blur_bilinear(u, v);
+    if (p.bg_mode != 0u) {
+        background = unpack_rgb(bg_rgba[idx]);
+    }
     let mask = sample_mask_bilinear(u, v);
-    let out_rgb = mix(blurred, sharp, mask);
+    let out_rgb = mix(background, sharp, mask);
     dst_rgba[idx] = pack_rgba(out_rgb);
 }

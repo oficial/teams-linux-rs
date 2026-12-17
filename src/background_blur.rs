@@ -4,6 +4,7 @@
 //! Model: Google MediaPipe Selfie Segmenter Landscape (144x256, Apache-2.0).
 //! No frames, pixels or user data ever leave the local device.
 
+use crate::background_image::BackgroundImage;
 use crate::i18n::tr;
 use iced::wgpu;
 use serde::{Deserialize, Serialize};
@@ -11,7 +12,7 @@ use std::{
     ffi::{CStr, CString, c_char, c_void},
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU8, Ordering},
     },
     time::{Duration, Instant},
@@ -49,16 +50,21 @@ const ACT_SIGMOID: u8 = 3;
 pub enum BackgroundBlur {
     Standard,
     Strong,
+    Image,
     #[default]
     #[serde(other)]
     Off,
 }
 
 impl BackgroundBlur {
-    pub const ALL: [Self; 3] = [Self::Off, Self::Standard, Self::Strong];
+    pub const ALL: [Self; 4] = [Self::Off, Self::Standard, Self::Strong, Self::Image];
 
     pub fn is_enabled(self) -> bool {
         !matches!(self, Self::Off)
+    }
+
+    pub fn is_image(self) -> bool {
+        matches!(self, Self::Image)
     }
 
     pub fn label(self) -> &'static str {
@@ -66,6 +72,7 @@ impl BackgroundBlur {
             Self::Off => tr("Off"),
             Self::Standard => tr("Standard blur"),
             Self::Strong => tr("Strong blur"),
+            Self::Image => tr("Background image"),
         }
     }
 
@@ -74,6 +81,7 @@ impl BackgroundBlur {
             Self::Off => tr("Off"),
             Self::Standard => tr("Standard"),
             Self::Strong => tr("Strong"),
+            Self::Image => tr("Image"),
         }
     }
 
@@ -82,6 +90,7 @@ impl BackgroundBlur {
             Self::Off => 0,
             Self::Standard => 1,
             Self::Strong => 2,
+            Self::Image => 3,
         }
     }
 
@@ -89,13 +98,14 @@ impl BackgroundBlur {
         match value {
             1 => Self::Standard,
             2 => Self::Strong,
+            3 => Self::Image,
             _ => Self::Off,
         }
     }
 
     fn blur_radius(self) -> u32 {
         match self {
-            Self::Off => 0,
+            Self::Off | Self::Image => 0,
             Self::Standard => 4,
             Self::Strong => 7,
         }
@@ -103,7 +113,7 @@ impl BackgroundBlur {
 
     fn blur_passes(self) -> u32 {
         match self {
-            Self::Off => 0,
+            Self::Off | Self::Image => 0,
             Self::Standard => 1,
             Self::Strong => 2,
         }
@@ -162,6 +172,7 @@ impl BlurBackend {
 struct BlurControlState {
     mode: AtomicU8,
     backend: AtomicU8,
+    image: Mutex<Option<Arc<BackgroundImage>>>,
 }
 
 /// Lock-free shared handle between the UI and camera capture workers so the
@@ -182,6 +193,21 @@ impl BlurControl {
 
     pub fn set_mode(&self, mode: BackgroundBlur) {
         self.0.mode.store(mode.as_u8(), Ordering::Release);
+    }
+
+    /// Replaces the local background image used by `BackgroundBlur::Image`.
+    /// `BackgroundImage::id` lets GPU backends skip re-uploading unchanged pixels.
+    pub fn set_image(&self, image: Option<Arc<BackgroundImage>>) {
+        let mut slot = self.0.image.lock().unwrap_or_else(|error| error.into_inner());
+        *slot = image;
+    }
+
+    pub fn image(&self) -> Option<Arc<BackgroundImage>> {
+        self.0
+            .image
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
     }
 
     pub fn active_backend(&self) -> Option<BlurBackend> {
@@ -783,7 +809,13 @@ impl CpuBlurPipeline {
         }
     }
 
-    fn compose_with_raw_mask(&mut self, rgba: &mut [u8], raw_mask: &[f32], mode: BackgroundBlur) {
+    fn compose_with_raw_mask(
+        &mut self,
+        rgba: &mut [u8],
+        raw_mask: &[f32],
+        mode: BackgroundBlur,
+        background: Option<&BackgroundImage>,
+    ) {
         let mw = MASK_WIDTH as usize;
         let mh = MASK_HEIGHT as usize;
         for my in 0..mh {
@@ -811,9 +843,51 @@ impl CpuBlurPipeline {
         }
         self.has_prev = true;
 
-        // 4x4 box downsample to 160x120
         let fw = FRAME_WIDTH as usize;
         let fh = FRAME_HEIGHT as usize;
+        if mode == BackgroundBlur::Image {
+            // Image mode skips downsample and Gaussian blur, compositing the
+            // full-resolution background directly with the same soft mask.
+            // Without a usable image it is a pass-through, like Off.
+            let Some(image) = background.filter(|image| valid_background_image(image)) else {
+                return;
+            };
+            for py in 0..fh {
+                let v = (py as f32 + 0.5) / fh as f32;
+                let my = v * mh as f32 - 0.5;
+                let myf = my.floor();
+                let mwy = my - myf;
+                let my0 = (myf as i32).clamp(0, mh as i32 - 1) as usize;
+                let my1 = (myf as i32 + 1).clamp(0, mh as i32 - 1) as usize;
+                for px in 0..fw {
+                    let u = (px as f32 + 0.5) / fw as f32;
+                    let mx = u * mw as f32 - 0.5;
+                    let mxf = mx.floor();
+                    let mwx = mx - mxf;
+                    let mx0 = (mxf as i32).clamp(0, mw as i32 - 1) as usize;
+                    let mx1 = (mxf as i32 + 1).clamp(0, mw as i32 - 1) as usize;
+                    let m00 = self.mask_curr[my0 * mw + mx0];
+                    let m01 = self.mask_curr[my0 * mw + mx1];
+                    let m10 = self.mask_curr[my1 * mw + mx0];
+                    let m11 = self.mask_curr[my1 * mw + mx1];
+                    let mask = ((m00 * (1.0 - mwx) + m01 * mwx) * (1.0 - mwy)
+                        + (m10 * (1.0 - mwx) + m11 * mwx) * mwy)
+                        .clamp(0.0, 1.0);
+                    let p = (py * fw + px) * 4;
+                    let inv = 1.0 - mask;
+                    for c in 0..3 {
+                        let bg = image.rgba[p + c] as f32;
+                        let sharp = rgba[p + c] as f32;
+                        let mixed = bg * inv + sharp * mask;
+                        rgba[p + c] = (mixed + 0.5).clamp(0.0, 255.0) as u8;
+                    }
+                    rgba[p + 3] = 255;
+                }
+            }
+            return;
+        }
+
+        // 4x4 box downsample to 160x120
         let bw = BLUR_WIDTH as usize;
         let bh = BLUR_HEIGHT as usize;
         let sx = fw / bw;
@@ -928,14 +1002,20 @@ impl CpuBlurPipeline {
         }
     }
 
-    fn process(&mut self, graph: &ModelGraph, rgba: &mut [u8], mode: BackgroundBlur) {
+    fn process(
+        &mut self,
+        graph: &ModelGraph,
+        rgba: &mut [u8],
+        mode: BackgroundBlur,
+        background: Option<&BackgroundImage>,
+    ) {
         self.preprocess_rgba(graph, rgba);
         self.run_network(graph);
         let out_off = graph.output_offset();
         let mask_len = (MASK_WIDTH * MASK_HEIGHT) as usize;
         // Clone only 144 KB slice of mask out of arena before borrowing self mutably.
         let raw_mask = self.arena[out_off..out_off + mask_len].to_vec();
-        self.compose_with_raw_mask(rgba, &raw_mask, mode);
+        self.compose_with_raw_mask(rgba, &raw_mask, mode, background);
     }
 }
 
@@ -972,6 +1052,8 @@ struct WgpuBlurPipeline {
     nn_arena_buf: wgpu::Buffer,
     src_rgba_buf: wgpu::Buffer,
     dst_rgba_buf: wgpu::Buffer,
+    bg_rgba_buf: wgpu::Buffer,
+    bg_image_id: u64,
     staging_buf: wgpu::Buffer,
     img_params_buf: wgpu::Buffer,
     nn_in_off: u32,
@@ -1003,6 +1085,10 @@ impl WgpuBlurPipeline {
         let mut chosen = None;
         for adapter in blur_adapters(&instance).into_iter().chain(fallback()) {
             if matches!(adapter.get_info().device_type, wgpu::DeviceType::Cpu) {
+                continue;
+            }
+            // The image pipeline uses 8 storage buffers (bindings 0-6 + image).
+            if adapter.limits().max_storage_buffers_per_shader_stage < 8 {
                 continue;
             }
             if let Some((device, queue)) = create(&adapter) {
@@ -1105,6 +1191,12 @@ impl WgpuBlurPipeline {
             label: Some("blur-dst-rgba"),
             size: frame_bytes,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let bg_rgba_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("blur-bg-rgba"),
+            size: frame_bytes,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let staging_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -1227,6 +1319,7 @@ impl WgpuBlurPipeline {
                 storage_entry(4, false),
                 storage_entry(5, false),
                 storage_entry(6, false),
+                storage_entry(8, true),
                 wgpu::BindGroupLayoutEntry {
                     binding: 7,
                     visibility: wgpu::ShaderStages::COMPUTE,
@@ -1275,6 +1368,10 @@ impl WgpuBlurPipeline {
                     binding: 7,
                     resource: img_params_buf.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: bg_rgba_buf.as_entire_binding(),
+                },
             ],
         });
         let img_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -1317,6 +1414,8 @@ impl WgpuBlurPipeline {
             nn_arena_buf,
             src_rgba_buf,
             dst_rgba_buf,
+            bg_rgba_buf,
+            bg_image_id: 0,
             staging_buf,
             img_params_buf,
             nn_in_off: graph.input_offset() as u32,
@@ -1327,7 +1426,7 @@ impl WgpuBlurPipeline {
 
         // Synthetic smoke probe before declaring GPU acceleration ready.
         let mut synthetic = vec![128u8; (FRAME_WIDTH * FRAME_HEIGHT * 4) as usize];
-        pipeline.process_full_gpu(&mut synthetic, BackgroundBlur::Standard)?;
+        pipeline.process_full_gpu(&mut synthetic, BackgroundBlur::Standard, None)?;
         pipeline.reset_temporal();
         Ok(pipeline)
     }
@@ -1336,7 +1435,7 @@ impl WgpuBlurPipeline {
         self.has_prev = false;
     }
 
-    fn write_img_params(&self, mode: BackgroundBlur) {
+    fn write_img_params(&self, mode: BackgroundBlur, bg_mode: bool) {
         let words: [u32; 12] = [
             FRAME_WIDTH,
             FRAME_HEIGHT,
@@ -1348,7 +1447,7 @@ impl WgpuBlurPipeline {
             self.nn_out_off,
             mode.blur_radius(),
             u32::from(self.has_prev),
-            0,
+            u32::from(bg_mode),
             0,
         ];
         let mut bytes = [0u8; 48];
@@ -1389,16 +1488,25 @@ impl WgpuBlurPipeline {
         }
     }
 
-    fn encode_blur_and_composite(&self, encoder: &mut wgpu::CommandEncoder, mode: BackgroundBlur) {
+    fn encode_blur_and_composite(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        mode: BackgroundBlur,
+        bg_mode: bool,
+    ) {
         let mask_wg = (MASK_WIDTH * MASK_HEIGHT).div_ceil(64);
         let blur_wg = (BLUR_WIDTH * BLUR_HEIGHT).div_ceil(64);
         let frame_wg = (FRAME_WIDTH * FRAME_HEIGHT).div_ceil(64);
 
         self.encode_img_pass(encoder, &self.p_mask_refine, mask_wg);
-        self.encode_img_pass(encoder, &self.p_downsample, blur_wg);
-        for _ in 0..mode.blur_passes() {
-            self.encode_img_pass(encoder, &self.p_blur_h, blur_wg);
-            self.encode_img_pass(encoder, &self.p_blur_v, blur_wg);
+        if !bg_mode {
+            // Image mode composites the supplied background directly, skipping
+            // downsample and Gaussian passes entirely.
+            self.encode_img_pass(encoder, &self.p_downsample, blur_wg);
+            for _ in 0..mode.blur_passes() {
+                self.encode_img_pass(encoder, &self.p_blur_h, blur_wg);
+                self.encode_img_pass(encoder, &self.p_blur_v, blur_wg);
+            }
         }
         self.encode_img_pass(encoder, &self.p_composite, frame_wg);
         encoder.copy_buffer_to_buffer(
@@ -1440,15 +1548,33 @@ impl WgpuBlurPipeline {
         Ok(())
     }
 
-    fn process_full_gpu(&mut self, rgba: &mut [u8], mode: BackgroundBlur) -> Result<(), &'static str> {
+    fn upload_background(&mut self, background: Option<&BackgroundImage>) {
+        let Some(image) = background.filter(|image| valid_background_image(image)) else {
+            return;
+        };
+        if self.bg_image_id != image.id {
+            self.queue.write_buffer(&self.bg_rgba_buf, 0, &image.rgba);
+            self.bg_image_id = image.id;
+        }
+    }
+
+    fn process_full_gpu(
+        &mut self,
+        rgba: &mut [u8],
+        mode: BackgroundBlur,
+        background: Option<&BackgroundImage>,
+    ) -> Result<(), &'static str> {
+        let background = background.filter(|image| valid_background_image(image));
+        let bg_mode = mode == BackgroundBlur::Image && background.is_some();
+        self.upload_background(background);
         self.queue.write_buffer(&self.src_rgba_buf, 0, rgba);
-        self.write_img_params(mode);
+        self.write_img_params(mode, bg_mode);
 
         let mut encoder = self.device.create_command_encoder(&Default::default());
         let mask_wg = (MASK_WIDTH * MASK_HEIGHT).div_ceil(64);
         self.encode_img_pass(&mut encoder, &self.p_preprocess, mask_wg);
         self.encode_nn(&mut encoder);
-        self.encode_blur_and_composite(&mut encoder, mode);
+        self.encode_blur_and_composite(&mut encoder, mode, bg_mode);
 
         self.submit_and_readback(encoder, rgba)?;
         self.has_prev = true;
@@ -1463,7 +1589,11 @@ impl WgpuBlurPipeline {
         rgba: &mut [u8],
         raw_mask: &[f32],
         mode: BackgroundBlur,
+        background: Option<&BackgroundImage>,
     ) -> Result<(), &'static str> {
+        let background = background.filter(|image| valid_background_image(image));
+        let bg_mode = mode == BackgroundBlur::Image && background.is_some();
+        self.upload_background(background);
         self.queue.write_buffer(&self.src_rgba_buf, 0, rgba);
         let mask_bytes: Vec<u8> = raw_mask.iter().flat_map(|v| v.to_le_bytes()).collect();
         self.queue.write_buffer(
@@ -1471,10 +1601,10 @@ impl WgpuBlurPipeline {
             (self.nn_out_off as u64) * 4,
             &mask_bytes,
         );
-        self.write_img_params(mode);
+        self.write_img_params(mode, bg_mode);
 
         let mut encoder = self.device.create_command_encoder(&Default::default());
-        self.encode_blur_and_composite(&mut encoder, mode);
+        self.encode_blur_and_composite(&mut encoder, mode, bg_mode);
         self.submit_and_readback(encoder, rgba)?;
         self.has_prev = true;
         Ok(())
@@ -1524,6 +1654,12 @@ impl WgpuBlurPipeline {
         readback.unmap();
         Ok(out)
     }
+}
+
+fn valid_background_image(image: &BackgroundImage) -> bool {
+    image.width == FRAME_WIDTH
+        && image.height == FRAME_HEIGHT
+        && image.rgba.len() == (FRAME_WIDTH * FRAME_HEIGHT * 4) as usize
 }
 
 fn storage_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
@@ -2002,11 +2138,26 @@ impl BackgroundBlurProcessor {
         }
     }
 
+    #[cfg(test)]
+    fn new_cpu(control: BlurControl) -> Self {
+        let graph = ModelGraph::load_embedded().ok();
+        let engine = graph.as_ref().map(|graph| ActiveEngine::Cpu(CpuBlurPipeline::new(graph)));
+        Self {
+            graph,
+            engine,
+            failed: false,
+            last_enabled: false,
+            control,
+        }
+    }
+
     /// Processes a single 640x480 RGBA frame in place when blur is enabled.
     /// Lazy-initializes hardware backends only on first activation.
     pub fn process_frame(&mut self, rgba: &mut [u8]) {
         let mode = self.control.mode();
-        if !mode.is_enabled() {
+        let background = if mode.is_image() { self.control.image() } else { None };
+        // Image mode without a loaded image is a pass-through, like Off.
+        if !mode.is_enabled() || (mode.is_image() && background.is_none()) {
             if self.last_enabled {
                 if let Some(engine) = &mut self.engine {
                     engine.reset_temporal();
@@ -2030,7 +2181,7 @@ impl BackgroundBlurProcessor {
         }
 
         let started = Instant::now();
-        let backend = self.run_once(rgba, mode);
+        let backend = self.run_once(rgba, mode, background.as_deref());
         if let Some(backend) = backend {
             self.control.set_active_backend(Some(backend));
             crate::live_trace::record(
@@ -2055,19 +2206,24 @@ impl BackgroundBlurProcessor {
         true
     }
 
-    fn run_once(&mut self, rgba: &mut [u8], mode: BackgroundBlur) -> Option<BlurBackend> {
+    fn run_once(
+        &mut self,
+        rgba: &mut [u8],
+        mode: BackgroundBlur,
+        background: Option<&BackgroundImage>,
+    ) -> Option<BlurBackend> {
         let graph = self.graph.as_ref()?;
         let engine = self.engine.as_mut()?;
         let result = match engine {
             ActiveEngine::NpuWithGpu { npu, gpu, mask_buf } => npu
                 .infer_from_rgba(rgba, mask_buf)
-                .and_then(|_| gpu.composite_with_external_mask(rgba, mask_buf, mode)),
+                .and_then(|_| gpu.composite_with_external_mask(rgba, mask_buf, mode, background)),
             ActiveEngine::NpuWithCpu { npu, cpu, mask_buf } => npu
                 .infer_from_rgba(rgba, mask_buf)
-                .map(|_| cpu.compose_with_raw_mask(rgba, mask_buf, mode)),
-            ActiveEngine::Gpu(gpu) => gpu.process_full_gpu(rgba, mode),
+                .map(|_| cpu.compose_with_raw_mask(rgba, mask_buf, mode, background)),
+            ActiveEngine::Gpu(gpu) => gpu.process_full_gpu(rgba, mode, background),
             ActiveEngine::Cpu(cpu) => {
-                cpu.process(graph, rgba, mode);
+                cpu.process(graph, rgba, mode, background);
                 Ok(())
             }
         };
@@ -2077,7 +2233,7 @@ impl BackgroundBlurProcessor {
 
         // Runtime failure on NPU or GPU falls back cleanly to CPU without dropping frames.
         let mut cpu = CpuBlurPipeline::new(graph);
-        cpu.process(graph, rgba, mode);
+        cpu.process(graph, rgba, mode, background);
         self.engine = Some(ActiveEngine::Cpu(cpu));
         self.control.set_active_backend(Some(BlurBackend::Cpu));
         crate::live_trace::record("video_blur_backend", 0, BlurBackend::Cpu.trace_code(), 1);
@@ -2202,6 +2358,10 @@ mod tests {
         }
         let future: BackgroundBlur = serde_json::from_str(r#""cinematic_v9""#).unwrap();
         assert_eq!(future, BackgroundBlur::Off);
+        assert!(BackgroundBlur::Image.is_enabled());
+        assert!(BackgroundBlur::Image.is_image());
+        assert_eq!(BackgroundBlur::Image.blur_radius(), 0);
+        assert_eq!(BackgroundBlur::Image.blur_passes(), 0);
     }
 
     #[test]
@@ -2210,7 +2370,7 @@ mod tests {
         let mut cpu = CpuBlurPipeline::new(&graph);
         let original = synthetic_portrait_frame();
         let mut blurred = original.clone();
-        cpu.process(&graph, &mut blurred, BackgroundBlur::Standard);
+        cpu.process(&graph, &mut blurred, BackgroundBlur::Standard, None);
 
         let out_off = graph.output_offset();
         let mask = &cpu.arena[out_off..out_off + (MASK_WIDTH * MASK_HEIGHT) as usize];
@@ -2248,6 +2408,150 @@ mod tests {
         assert_eq!(frame, original);
         assert!(proc.active_backend().is_none());
         assert!(control.active_backend().is_none());
+    }
+
+
+    fn solid_background_image(id: u64, rgb: [u8; 3]) -> Arc<BackgroundImage> {
+        let mut rgba = Vec::with_capacity((FRAME_WIDTH * FRAME_HEIGHT * 4) as usize);
+        for _ in 0..FRAME_WIDTH * FRAME_HEIGHT {
+            rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+        }
+        Arc::new(BackgroundImage {
+            id,
+            width: FRAME_WIDTH,
+            height: FRAME_HEIGHT,
+            rgba: Arc::from(rgba.into_boxed_slice()),
+            thumbnail: iced::widget::image::Handle::from_rgba(1, 1, vec![0; 4]),
+        })
+    }
+
+    fn patterned_background_pixel(x: u32, y: u32) -> [u8; 3] {
+        [
+            ((x * 13 + y * 3) & 0xff) as u8,
+            ((y * 11 + x * 5) & 0xff) as u8,
+            (((x ^ y) * 7) & 0xff) as u8,
+        ]
+    }
+
+    fn patterned_background_image(id: u64) -> Arc<BackgroundImage> {
+        let mut rgba = Vec::with_capacity((FRAME_WIDTH * FRAME_HEIGHT * 4) as usize);
+        for y in 0..FRAME_HEIGHT {
+            for x in 0..FRAME_WIDTH {
+                let [r, g, b] = patterned_background_pixel(x, y);
+                rgba.extend_from_slice(&[r, g, b, 255]);
+            }
+        }
+        Arc::new(BackgroundImage {
+            id,
+            width: FRAME_WIDTH,
+            height: FRAME_HEIGHT,
+            rgba: Arc::from(rgba.into_boxed_slice()),
+            thumbnail: iced::widget::image::Handle::from_rgba(1, 1, vec![0; 4]),
+        })
+    }
+
+    #[test]
+    fn image_mode_skips_blur_passes() {
+        let graph = ModelGraph::load_embedded().unwrap();
+        let mut cpu = CpuBlurPipeline::new(&graph);
+        cpu.blur_a.fill([123.0; 3]);
+        cpu.blur_b.fill([45.0; 3]);
+        let image = patterned_background_image(3);
+        let mut frame = synthetic_portrait_frame();
+        let raw_mask = vec![0.0f32; (MASK_WIDTH * MASK_HEIGHT) as usize];
+        cpu.compose_with_raw_mask(&mut frame, &raw_mask, BackgroundBlur::Image, Some(&image));
+        assert!(cpu.blur_a.iter().all(|pixel| *pixel == [123.0; 3]));
+        assert!(cpu.blur_b.iter().all(|pixel| *pixel == [45.0; 3]));
+    }
+
+    #[test]
+    fn cpu_composite_uses_image_for_background_and_keeps_foreground() {
+        let graph = ModelGraph::load_embedded().unwrap();
+        let mut cpu = CpuBlurPipeline::new(&graph);
+        let original = synthetic_portrait_frame();
+        let mut frame = original.clone();
+        let image = patterned_background_image(1);
+
+        // Ellipse over the synthetic head at (320, 200), in 256x144 mask space.
+        let mut raw_mask = vec![0.0f32; (MASK_WIDTH * MASK_HEIGHT) as usize];
+        for my in 0..MASK_HEIGHT {
+            for mx in 0..MASK_WIDTH {
+                let dx = (mx as f32 - 64.0) / 15.0;
+                let dy = (my as f32 - 40.0) / 19.0;
+                if dx * dx + dy * dy <= 1.0 {
+                    raw_mask[(my * MASK_WIDTH + mx) as usize] = 1.0;
+                }
+            }
+        }
+
+        cpu.compose_with_raw_mask(&mut frame, &raw_mask, BackgroundBlur::Image, Some(&image));
+
+        // Far background pixels become the supplied image colors exactly, not
+        // the checkerboard or a blurred/downsampled version of it.
+        let corner = ((16 * FRAME_WIDTH + 16) * 4) as usize;
+        assert_eq!(&frame[corner..corner + 3], &patterned_background_pixel(16, 16));
+        let other = ((45 * FRAME_WIDTH + 123) * 4) as usize;
+        assert_eq!(&frame[other..other + 3], &patterned_background_pixel(123, 45));
+        // Head center stays as the sharp camera pixel.
+        let head = ((200 * FRAME_WIDTH + 320) * 4) as usize;
+        assert_eq!(frame[head], original[head]);
+        assert_eq!(frame[head + 1], original[head + 1]);
+        assert_eq!(frame[head + 2], original[head + 2]);
+        assert_eq!(frame[corner + 3], 255);
+    }
+
+    #[test]
+    fn switching_image_while_preview_runs_updates_next_frame() {
+        let control = BlurControl::new(BackgroundBlur::Image);
+        control.set_image(Some(solid_background_image(1, [10, 20, 200])));
+        let mut processor = BackgroundBlurProcessor::new_cpu(control.clone());
+        let original = synthetic_portrait_frame();
+        let corner = ((16 * FRAME_WIDTH + 16) * 4) as usize;
+
+        let mut frame = original.clone();
+        processor.process_frame(&mut frame);
+        assert_eq!(&frame[corner..corner + 3], &[10, 20, 200]);
+        assert_eq!(processor.active_backend(), Some(BlurBackend::Cpu));
+
+        control.set_image(Some(solid_background_image(2, [210, 40, 20])));
+        frame.copy_from_slice(&original);
+        processor.process_frame(&mut frame);
+        assert_eq!(&frame[corner..corner + 3], &[210, 40, 20]);
+
+        // Removing the image while in Image mode is a safe pass-through.
+        control.set_image(None);
+        frame.copy_from_slice(&original);
+        processor.process_frame(&mut frame);
+        assert_eq!(frame, original);
+    }
+
+    #[test]
+    #[ignore = "requires a local Vulkan/wgpu GPU adapter; run explicitly for GPU parity"]
+    fn gpu_image_mode_matches_cpu_numerically() {
+        let graph = ModelGraph::load_embedded().unwrap();
+        let mut cpu = CpuBlurPipeline::new(&graph);
+        let mut gpu = WgpuBlurPipeline::init(&graph).expect("GPU wgpu blur pipeline");
+        let original = synthetic_portrait_frame();
+        // A high-frequency pattern catches an accidental downsample/blur pass
+        // that a solid color would hide.
+        let image = patterned_background_image(7);
+
+        let mut cpu_frame = original.clone();
+        cpu.process(&graph, &mut cpu_frame, BackgroundBlur::Image, Some(&image));
+        let mut gpu_frame = original;
+        gpu.process_full_gpu(&mut gpu_frame, BackgroundBlur::Image, Some(&image))
+            .unwrap();
+
+        let mut max_diff = 0u8;
+        let mut mean_diff = 0f64;
+        for (a, b) in cpu_frame.iter().zip(gpu_frame.iter()) {
+            let d = a.abs_diff(*b);
+            max_diff = max_diff.max(d);
+            mean_diff += f64::from(d);
+        }
+        mean_diff /= cpu_frame.len() as f64;
+        eprintln!("image mode parity GPU vs CPU: max_diff={max_diff} mean_diff={mean_diff:.4}");
+        assert!(max_diff <= 2, "image mode diverged: max_diff={max_diff}");
     }
 
     #[test]
@@ -2291,14 +2595,14 @@ mod tests {
         let mut work_gpu = frame.clone();
         for _ in 0..5 {
             work_gpu.copy_from_slice(&frame);
-            gpu.process_full_gpu(&mut work_gpu, BackgroundBlur::Standard)
+            gpu.process_full_gpu(&mut work_gpu, BackgroundBlur::Standard, None)
                 .unwrap();
         }
         let mut gpu_times_us = Vec::with_capacity(30);
         for _ in 0..30 {
             work_gpu.copy_from_slice(&frame);
             let t0 = Instant::now();
-            gpu.process_full_gpu(&mut work_gpu, BackgroundBlur::Standard)
+            gpu.process_full_gpu(&mut work_gpu, BackgroundBlur::Standard, None)
                 .unwrap();
             gpu_times_us.push(t0.elapsed().as_micros() as u64);
         }
@@ -2306,12 +2610,12 @@ mod tests {
 
         let mut work_cpu = frame.clone();
         cpu.reset_temporal();
-        cpu.process(&graph, &mut work_cpu, BackgroundBlur::Standard);
+        cpu.process(&graph, &mut work_cpu, BackgroundBlur::Standard, None);
         let mut cpu_times_us = Vec::with_capacity(5);
         for _ in 0..5 {
             work_cpu.copy_from_slice(&frame);
             let t0 = Instant::now();
-            cpu.process(&graph, &mut work_cpu, BackgroundBlur::Standard);
+            cpu.process(&graph, &mut work_cpu, BackgroundBlur::Standard, None);
             cpu_times_us.push(t0.elapsed().as_micros() as u64);
         }
         cpu_times_us.sort_unstable();
@@ -2320,7 +2624,7 @@ mod tests {
         for _ in 0..20 {
             work_gpu.copy_from_slice(&frame);
             let t0 = Instant::now();
-            gpu.process_full_gpu(&mut work_gpu, BackgroundBlur::Strong)
+            gpu.process_full_gpu(&mut work_gpu, BackgroundBlur::Strong, None)
                 .unwrap();
             gpu_strong_us.push(t0.elapsed().as_micros() as u64);
         }
@@ -2351,7 +2655,7 @@ mod tests {
             for _ in 0..5 {
                 work_npu.copy_from_slice(&frame);
                 npu.infer_from_rgba(&work_npu, &mut npu_mask).unwrap();
-                gpu.composite_with_external_mask(&mut work_npu, &npu_mask, BackgroundBlur::Standard)
+                gpu.composite_with_external_mask(&mut work_npu, &npu_mask, BackgroundBlur::Standard, None)
                     .unwrap();
             }
             let mut npu_total_us = Vec::with_capacity(30);
@@ -2361,7 +2665,7 @@ mod tests {
                 let t0 = Instant::now();
                 npu.infer_from_rgba(&work_npu, &mut npu_mask).unwrap();
                 let t_infer = t0.elapsed().as_micros() as u64;
-                gpu.composite_with_external_mask(&mut work_npu, &npu_mask, BackgroundBlur::Standard)
+                gpu.composite_with_external_mask(&mut work_npu, &npu_mask, BackgroundBlur::Standard, None)
                     .unwrap();
                 npu_infer_us.push(t_infer);
                 npu_total_us.push(t0.elapsed().as_micros() as u64);

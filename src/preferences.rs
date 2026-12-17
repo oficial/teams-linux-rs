@@ -114,6 +114,12 @@ pub struct Preferences {
     pub audio_input: String,
     pub audio_output: String,
     pub background_blur: crate::background_blur::BackgroundBlur,
+    /// File name of the managed local copy in `backgrounds/`; never a full path.
+    #[serde(default)]
+    pub background_image: Option<String>,
+    /// Original display name of the chosen image (sanitized, local only).
+    #[serde(default)]
+    pub background_image_name: Option<String>,
     #[serde(default)]
     pub keep_online: bool,
     pub close_to_tray: bool,
@@ -144,6 +150,8 @@ impl Default for Preferences {
             audio_input: String::new(),
             audio_output: String::new(),
             background_blur: crate::background_blur::BackgroundBlur::Off,
+            background_image: None,
+            background_image_name: None,
             keep_online: false,
             close_to_tray: false,
             last_selected_chat: None,
@@ -198,6 +206,21 @@ impl Preferences {
                 && chat.len() <= 512
                 && !chat.chars().any(char::is_control)
         });
+        self.background_image = self
+            .background_image
+            .take()
+            .map(|id| id.trim().to_owned())
+            .filter(|id| crate::background_image::valid_stored_id(id));
+        self.background_image_name = if self.background_image.is_some() {
+            self.background_image_name
+                .take()
+                .and_then(|name| crate::background_image::sanitize_display_name(&name))
+        } else {
+            None
+        };
+        if self.background_blur.is_image() && self.background_image.is_none() {
+            self.background_blur = crate::background_blur::BackgroundBlur::Off;
+        }
     }
 
     /// Visual reference preset. Keep user zoom, theme and device choices.
@@ -279,6 +302,51 @@ mod tests {
         let future: Preferences =
             serde_json::from_str(r#"{"background_blur":"future_mode"}"#).unwrap();
         assert_eq!(future.background_blur, crate::background_blur::BackgroundBlur::Off);
+    }
+    #[test]
+    fn background_image_preference_roundtrips_and_missing_falls_back_to_off() {
+        let old: Preferences = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.background_image, None);
+        assert_eq!(old.background_image_name, None);
+        let mut prefs = Preferences {
+            background_blur: crate::background_blur::BackgroundBlur::Image,
+            background_image: Some("abc123.png".into()),
+            background_image_name: Some("Escritório.png".into()),
+            ..old.clone()
+        };
+        prefs.normalize();
+        let restored: Preferences =
+            serde_json::from_slice(&serde_json::to_vec(&prefs).unwrap()).unwrap();
+        assert_eq!(restored, prefs);
+        assert_eq!(restored.background_blur, crate::background_blur::BackgroundBlur::Image);
+        assert_eq!(restored.background_image.as_deref(), Some("abc123.png"));
+
+        // Image mode without a stored image id must fall back to Off.
+        let mut missing: Preferences =
+            serde_json::from_str(r#"{"background_blur":"image"}"#).unwrap();
+        missing.normalize();
+        assert_eq!(missing.background_blur, crate::background_blur::BackgroundBlur::Off);
+        assert_eq!(missing.background_image, None);
+
+        // Traversal-like ids and control characters are rejected.
+        let mut invalid: Preferences = serde_json::from_str(
+            r#"{"background_blur":"image","background_image":"../escape.png","background_image_name":"bad\nname"}"#,
+        )
+        .unwrap();
+        invalid.normalize();
+        assert_eq!(invalid.background_blur, crate::background_blur::BackgroundBlur::Off);
+        assert_eq!(invalid.background_image, None);
+        assert_eq!(invalid.background_image_name, None);
+
+        // A valid id with an invalid display name still keeps the image; the
+        // display name falls back to the generic label when absent.
+        let mut unnamed: Preferences = serde_json::from_str(
+            r#"{"background_blur":"image","background_image":"abc123.png","background_image_name":"bad\nname"}"#,
+        )
+        .unwrap();
+        unnamed.normalize();
+        assert_eq!(unnamed.background_blur, crate::background_blur::BackgroundBlur::Image);
+        assert_eq!(unnamed.background_image_name, None);
     }
     #[test]
     fn old_sidebar_default_is_upgraded_once_and_custom_widths_survive() {

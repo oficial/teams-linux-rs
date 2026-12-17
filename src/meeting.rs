@@ -566,7 +566,7 @@ fn prejoin_body(state: &TeamsApp, size: iced::Size) -> Element<'_, AppMessage> {
         .align_y(Alignment::Center),
         crate::divider(),
         container(background_blur_controls(
-            state.preferences.background_blur,
+            state,
             camera_on
                 .then(|| state.blur_control.active_backend())
                 .flatten(),
@@ -2008,10 +2008,13 @@ fn camera_notice(snapshot: &crate::native_call::Snapshot) -> Option<String> {
 }
 
 fn background_blur_controls(
-    selected: crate::background_blur::BackgroundBlur,
+    state: &TeamsApp,
     backend: Option<crate::background_blur::BlurBackend>,
     stacked: bool,
-) -> Element<'static, AppMessage> {
+) -> Element<'_, AppMessage> {
+    let selected = state.preferences.background_blur;
+    let has_image = state.background_image.is_some();
+    let loading = state.background_image_loading;
     let mut header = row![
         text(tr("Background blur"))
             .size(12)
@@ -2037,13 +2040,20 @@ fn background_blur_controls(
     let mut choices = row![].spacing(6).align_y(Alignment::Center);
     for mode in crate::background_blur::BackgroundBlur::ALL {
         let active = mode == selected;
+        let action = if loading && mode.is_image() {
+            None
+        } else if mode.is_image() && !has_image {
+            Some(AppMessage::ChooseBackgroundImage)
+        } else {
+            Some(AppMessage::SelectBackgroundBlur(mode))
+        };
         choices = choices.push(
             button(
                 text(mode.short_label())
                     .size(12)
                     .font(if active { semibold() } else { crate::typography::regular() }),
             )
-            .on_press(AppMessage::SelectBackgroundBlur(mode))
+            .on_press_maybe(action)
             .padding([5, 10])
             .style(move |theme: &iced::Theme, status| {
                 let mut style = if active {
@@ -2061,17 +2071,116 @@ fn background_blur_controls(
             }),
         );
     }
+    let show_details = loading
+        || state.background_image.is_some()
+        || state.background_image_error.is_some();
+    let mut details = column![].spacing(6).width(Fill);
+    if show_details {
+        if loading {
+            details = details.push(
+                row![
+                    crate::spinner(16.0).style(|theme: &iced::Theme, _| iced::widget::svg::Style {
+                        color: Some(crate::appearance::tone(theme, Tone::Secondary)),
+                    }),
+                    text(tr("Loading image…"))
+                        .size(12)
+                        .style(ui_text(Tone::Secondary)),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            );
+        }
+        if let Some(background) = &state.background_image {
+            let name = state
+                .preferences
+                .background_image_name
+                .as_deref()
+                .unwrap_or(tr("Background image"));
+            let actions = row![
+                button(text(tr("Change image…")).size(12))
+                    .on_press_maybe((!loading).then_some(AppMessage::ChooseBackgroundImage))
+                    .padding([4, 8])
+                    .style(|theme: &iced::Theme, status| {
+                        let mut style =
+                            ui_button(Tone::Surface, Tone::Hover, Tone::Text, 4.0)(theme, status);
+                        style.border = iced::Border::default()
+                            .rounded(4.0)
+                            .width(1.0)
+                            .color(crate::appearance::tone(theme, Tone::MenuBorder));
+                        style
+                    }),
+                button(text(tr("Remove")).size(12))
+                    .on_press_maybe((!loading).then_some(AppMessage::RemoveBackgroundImage))
+                    .padding([4, 8])
+                    .style(|theme: &iced::Theme, status| {
+                        let mut style =
+                            ui_button(Tone::Surface, Tone::Hover, Tone::Text, 4.0)(theme, status);
+                        style.border = iced::Border::default()
+                            .rounded(4.0)
+                            .width(1.0)
+                            .color(crate::appearance::tone(theme, Tone::MenuBorder));
+                        style
+                    }),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center);
+            details = details.push(
+                row![
+                    image(background.thumbnail.clone())
+                        .width(64)
+                        .height(36)
+                        .content_fit(iced::ContentFit::Cover),
+                    column![
+                        text(name).size(12).style(ui_text(Tone::Text)),
+                        actions,
+                    ]
+                    .spacing(4)
+                    .width(Fill),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            );
+        } else if !loading {
+            details = details.push(
+                button(text(tr("Choose image…")).size(12))
+                    .on_press(AppMessage::ChooseBackgroundImage)
+                    .padding([4, 8])
+                    .style(|theme: &iced::Theme, status| {
+                        let mut style =
+                            ui_button(Tone::Surface, Tone::Hover, Tone::Text, 4.0)(theme, status);
+                        style.border = iced::Border::default()
+                            .rounded(4.0)
+                            .width(1.0)
+                            .color(crate::appearance::tone(theme, Tone::MenuBorder));
+                        style
+                    }),
+            );
+        }
+        if let Some(error) = &state.background_image_error {
+            details = details.push(
+                text(error.as_str())
+                    .size(12)
+                    .style(ui_text(Tone::Danger)),
+            );
+        }
+    }
     if stacked {
-        column![header, choices].spacing(8).width(Fill).into()
+        let mut content = column![header, choices];
+        if show_details {
+            content = content.push(details);
+        }
+        content.spacing(8).width(Fill).into()
     } else {
-        row![header, space::horizontal(), choices]
+        let mut content = column![row![header, space::horizontal(), choices]
             .spacing(8)
             .align_y(Alignment::Center)
-            .width(Fill)
-            .into()
+            .width(Fill)];
+        if show_details {
+            content = content.push(details);
+        }
+        content.spacing(8).width(Fill).into()
     }
 }
-
 fn camera_panel<'a>(
     state: &'a TeamsApp,
     join: &'a Prejoin,
@@ -2098,7 +2207,7 @@ fn camera_panel<'a>(
         text(tr("Camera")).size(13).font(semibold()).style(ui_text(Tone::Text)),
         text(label).size(14).style(ui_text(Tone::Text)),
         crate::divider(),
-        background_blur_controls(state.preferences.background_blur, blur_backend, true),
+        background_blur_controls(state, blur_backend, true),
         crate::divider(),
         text(tr("Choose your camera before joining the meeting.")).size(12).style(ui_text(Tone::Secondary)),
         text(camera_notice(snapshot).unwrap_or_default()).size(12).style(ui_text(Tone::Secondary)),

@@ -79,6 +79,12 @@ impl Control {
     pub fn set_blur(&self, mode: crate::background_blur::BackgroundBlur) {
         self.0.blur.set_mode(mode);
     }
+    pub fn set_blur_image(
+        &self,
+        image: Option<std::sync::Arc<crate::background_image::BackgroundImage>>,
+    ) {
+        self.0.blur.set_image(image);
+    }
     pub fn blur_backend(&self) -> Option<crate::background_blur::BlurBackend> {
         self.0.blur.active_backend()
     }

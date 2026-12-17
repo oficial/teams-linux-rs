@@ -719,6 +719,12 @@ impl Client {
     pub fn set_background_blur(&self, mode: crate::background_blur::BackgroundBlur) {
         self.video.set_blur(mode);
     }
+    pub fn set_background_image(
+        &self,
+        image: Option<std::sync::Arc<crate::background_image::BackgroundImage>>,
+    ) {
+        self.video.set_blur_image(image);
+    }
     pub fn set_screen_sharing(&self, enabled: bool) {
         self.share_commands.send_modify(|command| {
             command.generation = command.generation.wrapping_add(1).max(1);
