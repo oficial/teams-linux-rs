@@ -3022,15 +3022,29 @@ async fn active(
                         if !incoming.is_empty() {
                             let now = std::time::Instant::now();
                             let mut changed = false;
-                            let self_id = waiting.session.participant().id.as_str();
-                            let self_name = waiting.session.participant().display_name.as_str();
+                            let self_participant = waiting.session.participant().clone();
+                            let self_ids = [
+                                self_participant.id.as_str(),
+                                self_participant.participant_id.as_str(),
+                                self_participant.endpoint_id.as_str(),
+                            ];
                             for item in incoming {
                                 let (resolved_id, mut label) = roster.resolve_sender(
                                     &item.participant_id,
                                     item.endpoint_participant_id.as_deref(),
                                 );
-                                if label.is_empty() && resolved_id.eq_ignore_ascii_case(self_id) {
-                                    label = self_name.to_owned();
+                                if crate::call_reactions::is_self_reaction_echo(
+                                    &item,
+                                    &resolved_id,
+                                    &self_ids,
+                                ) {
+                                    // The sender's own reaction is added locally when
+                                    // the send request succeeds. Rendering the service
+                                    // echo too would show the same reaction twice.
+                                    continue;
+                                }
+                                if label.is_empty() && resolved_id.eq_ignore_ascii_case(self_participant.id.as_str()) {
+                                    label = self_participant.display_name.clone();
                                 }
                                 let mut normalized = item;
                                 normalized.participant_id = resolved_id;

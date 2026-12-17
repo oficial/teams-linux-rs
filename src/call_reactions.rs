@@ -116,6 +116,38 @@ pub struct IncomingReaction {
     pub count: u32,
 }
 
+impl IncomingReaction {
+    /// True when any identity in `identities` matches the sender MRI or the
+    /// endpoint participant id (case-insensitive).
+    pub fn matches_identity(&self, identities: &[&str]) -> bool {
+        let matches = |value: &str| {
+            !value.is_empty()
+                && identities
+                    .iter()
+                    .any(|identity| !identity.is_empty() && identity.eq_ignore_ascii_case(value))
+        };
+        matches(&self.participant_id)
+            || self
+                .endpoint_participant_id
+                .as_deref()
+                .is_some_and(matches)
+    }
+}
+
+/// True when an incoming reaction is the service echo of a reaction sent by
+/// this participant, either before or after sender resolution.
+pub fn is_self_reaction_echo(
+    incoming: &IncomingReaction,
+    resolved_participant_id: &str,
+    self_ids: &[&str],
+) -> bool {
+    incoming.matches_identity(self_ids)
+        || (!resolved_participant_id.is_empty()
+            && self_ids.iter().any(|id| {
+                !id.is_empty() && resolved_participant_id.eq_ignore_ascii_case(id)
+            }))
+}
+
 impl std::fmt::Debug for IncomingReaction {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("IncomingReaction")
@@ -166,6 +198,9 @@ impl ReactionFeed {
         skin_tone: Option<u8>,
         now: Instant,
     ) {
+        if !reaction_id.is_empty() && self.seen_ids.iter().any(|seen| seen == reaction_id) {
+            return;
+        }
         self.remember_id(reaction_id);
         self.push_entry(participant_id, sender_label, kind, skin_tone, 1, now);
     }
@@ -462,6 +497,61 @@ mod tests {
         assert!(!feed.prune(t0 + Duration::from_secs(4)));
         assert!(feed.prune(t0 + REACTION_TTL + Duration::from_millis(1)));
         assert!(feed.snapshot().is_empty());
+    }
+
+    #[test]
+    fn incoming_reaction_matches_self_by_mri_or_endpoint_identity() {
+        let reaction = IncomingReaction {
+            reaction_id: None,
+            participant_id: "8:orgid:self".into(),
+            endpoint_participant_id: Some("leg-self".into()),
+            kind: MeetingReactionKind::Heart,
+            skin_tone: None,
+            count: 1,
+        };
+        assert!(reaction.matches_identity(&["8:orgid:other", "8:ORGID:SELF"]));
+        assert!(reaction.matches_identity(&["leg-self"]));
+        assert!(!reaction.matches_identity(&["", "8:orgid:other"]));
+        assert!(is_self_reaction_echo(&reaction, "unresolved-alias", &["8:orgid:self"]));
+        let endpoint_only = IncomingReaction {
+            participant_id: "raw-alias".into(),
+            endpoint_participant_id: None,
+            ..reaction.clone()
+        };
+        assert!(is_self_reaction_echo(
+            &endpoint_only,
+            "8:orgid:self",
+            &["8:orgid:self"]
+        ));
+        assert!(!is_self_reaction_echo(
+            &endpoint_only,
+            "8:orgid:other",
+            &["8:orgid:self"]
+        ));
+    }
+
+    #[test]
+    fn local_sent_does_not_duplicate_an_echo_with_the_same_id() {
+        let mut feed = ReactionFeed::default();
+        let t0 = Instant::now();
+        let echo = IncomingReaction {
+            reaction_id: Some("rx-1".into()),
+            participant_id: "8:orgid:self".into(),
+            endpoint_participant_id: None,
+            kind: MeetingReactionKind::Like,
+            skin_tone: None,
+            count: 1,
+        };
+        assert!(feed.push_incoming(echo, "You".into(), t0));
+        feed.record_local_sent(
+            "rx-1",
+            "8:orgid:self".into(),
+            "You".into(),
+            MeetingReactionKind::Like,
+            None,
+            t0 + Duration::from_millis(50),
+        );
+        assert_eq!(feed.snapshot().len(), 1);
     }
 
     #[test]
