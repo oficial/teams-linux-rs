@@ -2413,7 +2413,11 @@ async fn resolve_mate_name(
     self_oid: &str,
 ) -> Result<Option<String>, ()> {
     if let Some(peer) = direct_peer_id(chat_id, self_oid) {
-        return peer_profile_name(client, &peer).await;
+        return match peer_profile_name(client, &peer).await {
+            Ok(Some(name)) => Ok(Some(name)),
+            Ok(None) => Ok(peer_message_name(client, chat_id, self_oid, Some(&peer)).await),
+            Err(()) => Err(()),
+        };
     }
     let members = thread_member_mris(client, chat_id).await.map_err(|_| ())?;
     if !members.iter().any(|member| mri_is_self(member, self_oid)) {
@@ -2432,7 +2436,38 @@ async fn resolve_mate_name(
     let Some(mate) = oid_from_orgid_mri(mates[0]) else {
         return Ok(None);
     };
-    peer_profile_name(client, &mate).await
+    match peer_profile_name(client, &mate).await? {
+        Some(name) => Ok(Some(name)),
+        None => Ok(peer_message_name(client, chat_id, self_oid, Some(&mate)).await),
+    }
+}
+
+/// Directory lookups only see identities in the signed-in tenant. Federated
+/// external users and bots return 404 there while their 1:1 thread still
+/// carries their display name on messages whose sender MRI matches the peer.
+/// Require that MRI attribution so a self/system message can never name the
+/// peer. Any failure falls back to the neutral direct-chat label.
+async fn peer_message_name(
+    client: &TeamsClient,
+    chat_id: &str,
+    self_oid: &str,
+    peer: Option<&str>,
+) -> Option<String> {
+    let messages = read_messages_data(client, chat_id, 20).await.ok()?;
+    messages.into_iter().rev().find_map(|message| {
+        let name = message.sender.trim();
+        let mri = message.sender_mri.trim();
+        if name.is_empty() || mri.is_empty() || mri_is_self(mri, self_oid) {
+            return None;
+        }
+        let sender_guid = mri.rsplit(':').next()?.trim();
+        if let Some(peer) = peer {
+            if !sender_guid.eq_ignore_ascii_case(peer) {
+                return None;
+            }
+        }
+        Some(name.to_owned())
+    })
 }
 
 async fn peer_profile_name(client: &TeamsClient, peer: &str) -> Result<Option<String>, ()> {
@@ -4967,17 +5002,17 @@ mod tests {
             "properties": {"consumptionhorizon": "1700000000000;1700000005000;client-1"}
         })).unwrap();
         assert_eq!(
-            conversation_info(&conversation).unwrap().read_horizon.as_deref(),
+            conversation_info(&conversation, 1_700_000_000).unwrap().read_horizon.as_deref(),
             Some("1700000000000;1700000005000;client-1")
         );
         let missing: Conversation =
             serde_json::from_value(serde_json::json!({"id": "chat-2"})).unwrap();
-        assert_eq!(conversation_info(&missing).unwrap().read_horizon, None);
+        assert_eq!(conversation_info(&missing, 1_700_000_000).unwrap().read_horizon, None);
         let nested_only: Conversation = serde_json::from_value(serde_json::json!({
             "id": "chat-3",
             "threadProperties": {"consumptionhorizon": "1700000000000;1700000000000;id"}
         })).unwrap();
-        assert_eq!(conversation_info(&nested_only).unwrap().read_horizon, None);
+        assert_eq!(conversation_info(&nested_only, 1_700_000_000).unwrap().read_horizon, None);
     }
 
     #[test]
@@ -7252,6 +7287,114 @@ mod mate_batch_tests {
             json!({"id":ME,"displayName":"Alex Silva"}).to_string())]).await;
         assert_eq!(resolve_mate_name(&mismatch.client(), &id, ME).await.ok().flatten(), None);
         assert_eq!(resolve_mate_name(&fake.client(), &id, "cccccccc-0000-0000-0000-000000000001").await.ok().flatten(), None);
+    }
+
+    #[tokio::test]
+    async fn federated_peer_missing_from_directory_uses_peer_message_author() {
+        let peer = "bbbbbbbb-0000-0000-0000-000000000009";
+        let id = format!("19:{ME}_{peer}@unq.gbl.spaces");
+        let messages_path: &'static str = Box::leak(
+            format!("/chat/v1/users/ME/conversations/{id}/messages").into_boxed_str(),
+        );
+        let fake = Fake::start(vec![
+            (
+                "GET",
+                "/graph/users/bbbbbbbb-0000-0000-0000-000000000009",
+                404,
+                String::new(),
+            ),
+            (
+                "GET",
+                messages_path,
+                200,
+                json!({"messages": [
+                    {
+                        "id": "1",
+                        "messagetype": "Text",
+                        "content": "Olá",
+                        "imdisplayname": "Cliente Externo",
+                        "from": format!("https://chat.example.test/v1/users/ME/contacts/8:orgid:{peer}"),
+                        "originalarrivaltime": "2026-12-02T19:24:00Z"
+                    },
+                    {
+                        "id": "2",
+                        "messagetype": "Text",
+                        "content": "Resposta",
+                        "imdisplayname": "Alex Silva",
+                        "from": format!("https://chat.example.test/v1/users/ME/contacts/8:orgid:{ME}"),
+                        "originalarrivaltime": "2026-12-02T19:25:01Z"
+                    }
+                ]})
+                .to_string(),
+            ),
+        ])
+        .await;
+        assert_eq!(
+            resolve_mate_name(&fake.client(), &id, ME)
+                .await
+                .ok()
+                .flatten()
+                .as_deref(),
+            Some("Cliente Externo")
+        );
+        assert_eq!(fake.requests().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn directory_names_an_external_direct_chat_from_peer_messages_and_caches_it() {
+        let peer = "bbbbbbbb-0000-0000-0000-000000000010";
+        let id = format!("19:{ME}_{peer}@unq.gbl.spaces");
+        let messages_path: &'static str = Box::leak(
+            format!("/chat/v1/users/ME/conversations/{id}/messages").into_boxed_str(),
+        );
+        let fake = Fake::start(vec![
+            (
+                "GET",
+                "/graph/users/bbbbbbbb-0000-0000-0000-000000000010",
+                404,
+                String::new(),
+            ),
+            (
+                "GET",
+                messages_path,
+                200,
+                json!({"messages": [{
+                    "id": "1",
+                    "messagetype": "Text",
+                    "content": "Olá",
+                    "imdisplayname": "Cliente Externo",
+                    "from": format!("https://chat.example.test/v1/users/ME/contacts/8:orgid:{peer}")
+                }]})
+                .to_string(),
+            ),
+            (
+                "GET",
+                "/chat/v1/users/ME/conversations",
+                200,
+                json!({"conversations": [{
+                    "id": id,
+                    "lastMessage": {
+                        "imdisplayname": "Alex Silva",
+                        "content": "Resposta",
+                        "from": format!("https://chat.example.test/v1/users/ME/contacts/8:orgid:{ME}")
+                    }
+                }]})
+                .to_string(),
+            ),
+        ])
+        .await;
+        let cache = Mutex::new(MateNames::default());
+        let chats = list_chats_with_cache(&fake.client(), 10, ME, &cache, 1_000)
+            .await
+            .unwrap();
+        assert_eq!(chats[0].name, "Cliente Externo");
+        assert!(chats[0].peer_name_verified);
+        assert_eq!(fake.requests().len(), 3);
+        let again = list_chats_with_cache(&fake.client(), 10, ME, &cache, 1_001)
+            .await
+            .unwrap();
+        assert_eq!(again[0].name, "Cliente Externo");
+        assert_eq!(fake.requests().len(), 4, "cached external peer needs only the directory read");
     }
 
     #[tokio::test]
