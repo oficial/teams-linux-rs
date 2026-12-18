@@ -966,7 +966,7 @@ async fn drive(
             // token if TRAP rejects a cached token with HTTP 401).
             let mut grant = None;
             let mut current_request = request;
-            for attempt in 1usize..=2 {
+            for attempt in 1usize..=3 {
                 let fetched = tokio::select! { biased;
                     _ = cancel.changed() => return stopped(&subscription),
                     result = current_request.clone().fetch() => result,
@@ -983,7 +983,7 @@ async fn drive(
                             2,
                             attempt,
                         );
-                        if attempt == 2 {
+                        if attempt == 3 {
                             return Err(Fault::Media);
                         }
                         if matches!(err, crate::call_relay::RelayError::Http(401)) {
@@ -995,7 +995,7 @@ async fn drive(
                         }
                         tokio::select! { biased;
                             _ = cancel.changed() => return stopped(&subscription),
-                            _ = tokio::time::sleep(Duration::from_millis(150)) => {}
+                            _ = tokio::time::sleep(Duration::from_millis(200 * attempt as u64)) => {}
                         }
                     }
                 }
@@ -1288,7 +1288,7 @@ async fn fetch_webrtc_ice(
         return Err(Fault::Media);
     };
     let mut grant = None;
-    for attempt in 1usize..=2 {
+    for attempt in 1usize..=3 {
         let fetched = tokio::select! { biased;
             _ = cancel.changed() => return Ok(None),
             result = current_request.clone().fetch() => result,
@@ -1305,7 +1305,7 @@ async fn fetch_webrtc_ice(
                     2,
                     attempt,
                 );
-                if attempt == 2 {
+                if attempt == 3 {
                     return Err(Fault::Media);
                 }
                 if matches!(err, crate::call_relay::RelayError::Http(401)) {
@@ -1319,7 +1319,7 @@ async fn fetch_webrtc_ice(
                 }
                 tokio::select! { biased;
                     _ = cancel.changed() => return Ok(None),
-                    _ = tokio::time::sleep(Duration::from_millis(150)) => {}
+                    _ = tokio::time::sleep(Duration::from_millis(200 * attempt as u64)) => {}
                 }
             }
         }
@@ -3197,7 +3197,10 @@ async fn active(
                         }
                     }
                 }
-                if !waiting.session.media_running(){return Err(Fault::Media);}
+                if !waiting.session.media_running(){
+                    crate::live_trace::record("call_webrtc_media_stopped_v1", 0, usize::from(waiting.session.webrtc(key).is_some()), 0);
+                    return Err(Fault::Media);
+                }
                 let level = if microphone.is_muted() {
                     0
                 } else {
@@ -3881,7 +3884,10 @@ async fn active(
                 }
             },
             result=request(&mut mute_job)=>{
-                if !waiting.session.media_running(){return Err(Fault::Media);}
+                if !waiting.session.media_running(){
+                    crate::live_trace::record("call_webrtc_media_stopped_v1", 0, usize::from(waiting.session.webrtc(key).is_some()), 1);
+                    return Err(Fault::Media);
+                }
                 mute_job=None;
                 confirmed=result.is_ok().then_some(in_flight);
                 let muted=microphone.confirm(in_flight,result.is_ok());

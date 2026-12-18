@@ -173,6 +173,10 @@ impl RelayRequest {
         );
         let client = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            // Leave room inside the 8 s request budget to try the remaining
+            // resolved addresses when one family is blackholed (for example
+            // IPv4 on a USB-tethered IPv6-only link).
+            .connect_timeout(Duration::from_secs(3))
             .timeout(Duration::from_secs(8))
             .build()
             .map_err(|_| RelayError::Network)?;

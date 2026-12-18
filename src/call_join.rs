@@ -1276,11 +1276,34 @@ impl WaitingMeeting {
         #[cfg(feature = "libwebrtc-av")]
         let webrtc_answer = if is_webrtc {
             if !matches!(content_type, "application/sdp" | "application/sdp-ngc-1.0") {
+                crate::live_trace::record("call_webrtc_acceptance_fail_v1", 0, 1, 0);
                 return Err(JoinError::Media(MediaError::UnsupportedContentType));
             }
-            let text = ost::calling::sdp_compress::decompress_sdp_with_limit(blob, crate::call_media::MAX_SDP_BYTES)
-                .map_err(|_| JoinError::Media(MediaError::InvalidDescription))?;
-            teams_av::sdp::parse(&text).map_err(|_| JoinError::Media(MediaError::InvalidDescription))?;
+            let text = match ost::calling::sdp_compress::decompress_sdp_with_limit(blob, crate::call_media::MAX_SDP_BYTES) {
+                Ok(text) => text,
+                Err(_) => {
+                    crate::live_trace::record("call_webrtc_acceptance_fail_v1", blob.len() as u64, 2, 0);
+                    return Err(JoinError::Media(MediaError::InvalidDescription));
+                }
+            };
+            let parsed = match teams_av::sdp::parse(&text) {
+                Ok(parsed) => parsed,
+                Err(_) => {
+                    crate::live_trace::record("call_webrtc_acceptance_fail_v1", text.len() as u64, 3, 0);
+                    return Err(JoinError::Media(MediaError::InvalidDescription));
+                }
+            };
+            let folded = parsed.media.iter().filter(|line| {
+                line.value("x-multi-stream")
+                    .and_then(|value| value.split_whitespace().next()?.parse::<usize>().ok())
+                    .is_some_and(|count| count > 1)
+            }).count();
+            crate::live_trace::record(
+                "call_webrtc_acceptance_sdp_v1",
+                text.len() as u64,
+                parsed.media.len(),
+                folded,
+            );
             Some(text)
         } else { None };
         let remote = if is_webrtc { None } else {

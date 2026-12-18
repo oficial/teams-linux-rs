@@ -50,10 +50,32 @@ impl Session {
         if *cancel.borrow() || cancel.has_changed().is_err() {
             return Err(());
         }
-        let plan = engine.receive_plan(answer).map_err(|_| ())?;
+        let plan = match engine.receive_plan(answer) {
+            Ok(plan) => plan,
+            Err(_) => {
+                crate::live_trace::record(
+                    "call_webrtc_answer_fail_v1",
+                    answer.len() as u64,
+                    1,
+                    0,
+                );
+                return Err(());
+            }
+        };
         tokio::select! { biased;
             _ = cancel.changed() => return Err(()),
-            result = engine.apply_answer(answer) => result.map_err(|_| ())?,
+            result = engine.apply_answer(answer) => match result {
+                Ok(()) => {}
+                Err(_) => {
+                    crate::live_trace::record(
+                        "call_webrtc_answer_fail_v1",
+                        answer.len() as u64,
+                        2,
+                        0,
+                    );
+                    return Err(());
+                }
+            },
         }
         Self::finish_connect(engine, plan, io, control, cancel).await
     }
@@ -154,7 +176,10 @@ impl Session {
         let mut bridge = PcmBridge::start(gate.clone(), io.microphone, io.speaker);
         let microphone_level = bridge.microphone_level_handle();
         let remote_audio_level = bridge.remote_audio_level_handle();
-        let mut incoming = engine.take_incoming().ok_or(())?;
+        let Some(mut incoming) = engine.take_incoming() else {
+            record_fail(5, &engine);
+            return Err(());
+        };
         let mut candidates = engine.take_candidates();
         let (volume, mut volume_rx) = watch::channel(100u8);
         let (stop, mut stopped) = watch::channel(false);
@@ -173,11 +198,12 @@ impl Session {
         let accept_any_video = allowed_camera_mids.is_empty();
         let manager = tokio::spawn(async move {
             let mut videos: Vec<JoinHandle<()>> = Vec::new();
+            let mut exit_reason = 0usize;
             loop {
                 tokio::select! {
                     _ = stopped.changed() => break,
                     _ = volume_rx.changed() => bridge.set_volume(*volume_rx.borrow_and_update()),
-                    candidate = async { match &mut candidates { Some(source) => source.recv().await, None => std::future::pending().await } } => if candidate.is_none() { break; },
+                    candidate = async { match &mut candidates { Some(source) => source.recv().await, None => std::future::pending().await } } => if candidate.is_none() { exit_reason = 1; break; },
                     next = incoming.recv() => match next {
                         Some(incoming) => {
                             let initial_presentation = incoming.mid.as_deref().is_some_and(|m| {
@@ -186,7 +212,7 @@ impl Session {
                             });
                             match incoming.track {
                             MediaStreamTrack::Audio(track) => {
-                                if bridge.add_remote_track(track).is_err() { break; }
+                                if bridge.add_remote_track(track).is_err() { exit_reason = 4; break; }
                             }
                             MediaStreamTrack::Video(track) => {
                                 let mid = incoming.mid.clone();
@@ -209,7 +235,7 @@ impl Session {
                                     continue;
                                 }
                                 videos.retain(|job| !job.is_finished());
-                                if videos.len() >= 16 { break; }
+                                if videos.len() >= 16 { exit_reason = 3; break; }
                                 let output = output.clone();
                                 let screen_mid = screen_mid.clone();
                                 let screen_mids = screen_mids.clone();
@@ -247,12 +273,15 @@ impl Session {
                             }
                             }
                         }
-                        None => break,
+                        None => { exit_reason = 2; break; }
                     },
                     _ = tokio::time::sleep(Duration::from_millis(100)) => {
-                        if bridge.failed() { break; }
+                        if bridge.failed() { exit_reason = 5; break; }
                     }
                 }
+            }
+            if exit_reason != 0 {
+                crate::live_trace::record("call_webrtc_manager_exit_v1", 0, exit_reason, 0);
             }
             for video in &videos {
                 video.abort();
