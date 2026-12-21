@@ -1554,3 +1554,134 @@ fn focus_stays_in_the_composer_after_sending_a_plain_message() {
     }
     assert_eq!(state.draft, "x", "typing must continue without clicking the composer again");
 }
+
+#[test]
+fn shift_enter_followed_by_another_queued_key_keeps_the_newline_and_focus() {
+    use iced::keyboard::{self, Key, Location, Modifiers, key::{Code, Named, Physical}};
+
+    struct IsFocused(bool);
+    impl Operation for IsFocused {
+        fn focusable(
+            &mut self,
+            id: Option<&widget::Id>,
+            _: Rectangle,
+            state: &mut dyn widget::operation::Focusable,
+        ) {
+            if id == Some(&widget::Id::new(composer_frame::RICH_EDITOR)) && state.is_focused() {
+                self.0 = true;
+            }
+        }
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+    }
+
+    let renderer = headless_renderer();
+    let mut state = TeamsApp::from_client_id(String::new());
+    state.load_demo_data();
+    state.drafts_loaded = true;
+    state.preferences.enter_sends = true;
+    let size = Size::new(1024, 720);
+    let viewport = Rectangle::with_size(Size::new(size.width as f32, size.height as f32));
+    let limits = layout::Limits::new(Size::ZERO, Size::new(size.width as f32, size.height as f32));
+    let mut tree = Tree::empty();
+    let press = |key: Key, physical: Code, modifiers, text: Option<&str>| {
+        let modified_key = key.clone();
+        iced::Event::Keyboard(keyboard::Event::KeyPressed {
+            key,
+            modified_key,
+            physical_key: Physical::Code(physical),
+            location: Location::Standard,
+            modifiers,
+            text: text.map(Into::into),
+            repeat: false,
+        })
+    };
+
+    let _ = update_inner(&mut state, AppMessage::DraftChanged("linha 1".into()));
+    assert!(!state.composer_uses_editor());
+    {
+        let mut element = view_impl(&state);
+        tree.diff(element.as_widget());
+        let node = element.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        let mut focus = widget::operation::focusable::focus(widget::Id::new(composer_frame::TEXT_INPUT));
+        element.as_widget_mut().operate(&mut tree, Layout::new(&node), &renderer, &mut focus);
+    }
+
+    // Both key events are delivered to the stale plain widget before update
+    // swaps in the rich editor, as Iced can batch consecutive key presses.
+    let mut messages = Vec::new();
+    {
+        let mut element = view_impl(&state);
+        tree.diff(element.as_widget());
+        let node = element.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        {
+            let mut shell = iced::advanced::Shell::new(&mut messages);
+            element.as_widget_mut().update(
+                &mut tree,
+                &press(Key::Named(Named::Enter), Code::Enter, Modifiers::SHIFT, None),
+                Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut iced::advanced::clipboard::Null,
+                &mut shell,
+                &viewport,
+            );
+        }
+        for letter in ["a", "b"] {
+            let mut shell = iced::advanced::Shell::new(&mut messages);
+            element.as_widget_mut().update(
+                &mut tree,
+                &press(Key::Character(letter.into()), Code::KeyA, Modifiers::empty(), Some(letter)),
+                Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut iced::advanced::clipboard::Null,
+                &mut shell,
+                &viewport,
+            );
+        }
+    }
+    assert!(
+        messages.iter().any(|message| matches!(message, AppMessage::ComposerLineBreak(Some((7, 7))))),
+        "Shift+Enter must still request the line break"
+    );
+    for message in messages {
+        let _ = update(&mut state, message);
+    }
+    assert_eq!(state.draft, "linha 1\nab");
+    assert!(state.composer_uses_editor());
+
+    let mut messages = Vec::new();
+    {
+        let mut element = view_impl(&state);
+        tree.diff(element.as_widget());
+        let node = element.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        let mut focus = widget::operation::focusable::focus(widget::Id::new(composer_frame::RICH_EDITOR));
+        element.as_widget_mut().operate(&mut tree, Layout::new(&node), &renderer, &mut focus);
+        let mut shell = iced::advanced::Shell::new(&mut messages);
+        element.as_widget_mut().update(
+            &mut tree,
+            &press(Key::Character("c".into()), Code::KeyC, Modifiers::empty(), Some("c")),
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut shell,
+            &viewport,
+        );
+    }
+    for message in messages {
+        let _ = update(&mut state, message);
+    }
+    assert_eq!(state.draft, "linha 1\nabc");
+    assert!(state.composer_uses_editor());
+    let mut focused = IsFocused(false);
+    {
+        let mut element = view_impl(&state);
+        tree.diff(element.as_widget());
+        let node = element.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        element.as_widget_mut().operate(&mut tree, Layout::new(&node), &renderer, &mut focused);
+    }
+    assert!(focused.0, "the rich editor must keep focus after the queued key");
+}

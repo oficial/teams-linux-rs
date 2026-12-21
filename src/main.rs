@@ -2668,6 +2668,17 @@ struct ScheduleEditState {
     fetched: Option<calendar::EditableCalendarEvent>,
 }
 
+#[derive(Clone)]
+struct ComposerLineBreakPending {
+    key: Option<String>,
+    /// Last plain-input value without its line break. Queued DraftChanged
+    /// events from the old single-line input are reconciled against this.
+    plain: String,
+    /// Grapheme offsets in `plain` where the line break(s) were inserted.
+    newline_offsets: Vec<usize>,
+    rich: String,
+}
+
 struct TeamsApp {
     resizing_sidebar: bool,
     chat_render_revision: u64,
@@ -2825,6 +2836,9 @@ struct TeamsApp {
     pending_cleared_revision: u64,
     /// Previous composer text still sitting in the widget until the next frame.
     composer_superseded: Option<String>,
+    /// A plain-input Shift+Enter moved the composer to the rich editor while
+    /// queued key events may still be delivered by the old single-line input.
+    composer_line_break: Option<ComposerLineBreakPending>,
     session_epoch: u64,
     retry_sends: HashMap<String, SendAttempt>,
     pending_send: Option<SendAttempt>,
@@ -6252,6 +6266,7 @@ impl TeamsApp {
 
     fn restore_draft(&mut self) {
         self.draft_history.reset();
+        self.composer_line_break = None;
         self.draft = self
             .draft_key()
             .and_then(|key| self.drafts.get(&key).cloned())
@@ -6321,6 +6336,7 @@ impl TeamsApp {
     }
 
     fn step_draft_history(&mut self, redo: bool) -> Task<AppMessage> {
+        self.composer_line_break = None;
         let Some(key) = self.draft_key() else { return Task::none(); };
         let current = self.undo_snapshot();
         let Some(snapshot) = self.draft_history.step(&key, current.clone(), redo) else { return Task::none(); };
@@ -6616,6 +6632,7 @@ impl TeamsApp {
             self.composer_menu = None;
             return;
         }
+        self.composer_line_break = None;
         self.draft_history.reset();
         self.mention_composer.close();self.mention_composer.editor=false;self.mention_composer.caret=0;
         self.composer_superseded = Some(sent.to_owned());
@@ -6855,6 +6872,7 @@ impl TeamsApp {
             pending_draft_revision: 0,
             pending_cleared_revision: 0,
             composer_superseded: None,
+            composer_line_break: None,
             session_epoch: 0,
             history_before: None,
             loading_history: false,
@@ -15884,6 +15902,98 @@ fn sync_composer_mentions(state:&mut TeamsApp)->Task<AppMessage> {
     Task::perform(background::run(move||graph::load_mention_members(session,&request)),move|result|AppMessage::MentionMembersLoaded(epoch,sequence,chat.clone(),result))
 }
 
+fn line_break_graphemes(value: &str) -> Vec<&str> {
+    unicode_segmentation::UnicodeSegmentation::graphemes(value, true).collect()
+}
+
+fn line_break_render(plain: &[&str], offsets: &[usize]) -> String {
+    let mut rich = String::new();
+    let mut offset = 0;
+    for (index, grapheme) in plain.iter().enumerate() {
+        while offset < offsets.len() && offsets[offset] <= index {
+            rich.push('\n');
+            offset += 1;
+        }
+        rich.push_str(grapheme);
+    }
+    while offset < offsets.len() {
+        rich.push('\n');
+        offset += 1;
+    }
+    rich
+}
+
+fn line_break_rich_index(offsets: &[usize], plain_index: usize) -> usize {
+    plain_index + offsets.iter().filter(|&&offset| offset <= plain_index).count()
+}
+
+/// The plain `text_input` cannot show a newline, so Shift+Enter swaps in the
+/// rich editor. Iced may deliver keys pressed just after Shift+Enter to the
+/// old plain widget before that update rebuilds the view; keep the newline
+/// and insert those plain-text edits into the rich draft.
+fn reconcile_queued_plain_input(state: &mut TeamsApp, input: String) -> String {
+    let Some(pending) = state.composer_line_break.as_ref() else {
+        return input;
+    };
+    if pending.key != state.draft_key()
+        || state.draft != pending.rich
+        || input == pending.plain
+        || input.contains('\n')
+    {
+        return input;
+    }
+    let old = line_break_graphemes(&pending.plain);
+    let new = line_break_graphemes(&input);
+    let prefix = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
+    let suffix = old[prefix..]
+        .iter()
+        .rev()
+        .zip(new[prefix..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let old_end = old.len().saturating_sub(suffix);
+    let new_end = new.len().saturating_sub(suffix);
+    let removed = old_end.saturating_sub(prefix);
+    let inserted = new_end.saturating_sub(prefix);
+    if removed == 0 && inserted == 0 {
+        return input;
+    }
+    let mut offsets = pending.newline_offsets.clone();
+    if removed == 0 {
+        for offset in &mut offsets {
+            if *offset > prefix {
+                *offset += inserted;
+            }
+        }
+    } else {
+        offsets.retain_mut(|offset| {
+            if *offset <= prefix {
+                true
+            } else if *offset >= old_end {
+                *offset = *offset - removed + inserted;
+                true
+            } else {
+                *offset = prefix;
+                true
+            }
+        });
+    }
+    offsets.sort_unstable();
+    offsets.retain(|offset| *offset <= new.len());
+    let rich = line_break_render(&new, &offsets);
+    let caret = line_break_rich_index(&offsets, new_end.min(new.len()));
+    if offsets.is_empty() {
+        state.composer_line_break = None;
+    } else if let Some(pending) = state.composer_line_break.as_mut() {
+        pending.plain = input.clone();
+        pending.newline_offsets = offsets;
+        pending.rich = rich.clone();
+    }
+    state.composer_content = crate::composer_decorations::Content::with_text(&rich);
+    state.composer_content.move_to(message_body::editor_cursor_at(&rich, caret));
+    rich
+}
+
 fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
     match message {
         AppMessage::StartSidebarResize => { state.resizing_sidebar = true; Task::none() }
@@ -17965,6 +18075,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             Task::none()
         }
         AppMessage::PasteClipboard(selection) => {
+            state.composer_line_break = None;
             if state.clipboard_reading {
                 return Task::none();
             }
@@ -25865,6 +25976,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
         AppMessage::RedoDraft => state.step_draft_history(true),
         AppMessage::DraftChanged(input) => {
             let input = state.without_superseded_prefix(input);
+            let input = reconcile_queued_plain_input(state, input);
             let input_caret = mention_composer::edit_cursor(&state.draft, &input);
             let (draft, mention_caret) = emoji::expand_text_emoticons(&input, input_caret);
             let changed = state.draft != draft;
@@ -25896,10 +26008,13 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             }
             state.mention_composer.caret=mention_caret;
             let mention_task=sync_composer_mentions(state);
-            let focus=if !was_editor && state.composer_uses_editor() {
+            let now_editor = state.composer_uses_editor();
+            let focus=if !was_editor && now_editor {
                 state.composer_content=crate::composer_decorations::Content::with_text(&state.draft);
                 state.composer_content.move_to(message_body::editor_cursor_at(&state.draft,mention_caret));
                 iced::widget::operation::focus("message-composer-rich")
+            }else if was_editor && !now_editor {
+                state.restore_composer_selection((mention_caret, mention_caret))
             }else{Task::none()};
             state.draft_selection = None;
             state.link_target = None;
@@ -25922,6 +26037,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             Task::batch([mention_task,focus])
         }
         AppMessage::DraftAction(action) => {
+            state.composer_line_break = None;
             if !state.composer_uses_editor() {
                 return Task::none();
             }
@@ -26632,6 +26748,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             update_inner(state, AppMessage::ClearDraftText)
         }
         AppMessage::ClearDraftText => {
+            state.composer_line_break = None;
             let Some(key) = state.draft_key() else { return Task::none(); };
             state.important_drafts.remove(&key);
             let shell_left = state
@@ -26671,6 +26788,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             {
                 return Task::none();
             }
+            state.composer_line_break = None;
             if let Some(id)=state.editing_message_id.clone() {return update_inner(state,AppMessage::SaveMessageEdit(id));}
             let preparing_document = state
                 .pending_document_stage
@@ -27050,28 +27168,55 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             Task::none()
         }
         AppMessage::ComposerLineBreak(selection) => {
+            let key = state.draft_key();
             let draft = state.draft.clone();
-            let graphemes = unicode_segmentation::UnicodeSegmentation::graphemes(
-                draft.as_str(),
-                true,
-            )
-            .collect::<Vec<_>>();
+            let (plain, mut offsets) = state
+                .composer_line_break
+                .take()
+                .filter(|pending| pending.key == key && pending.rich == draft)
+                .map(|pending| (pending.plain, pending.newline_offsets))
+                .unwrap_or((draft, Vec::new()));
+            let graphemes = line_break_graphemes(&plain);
             let length = graphemes.len();
             let (start, end) = selection.unwrap_or((length, length));
             let start = start.min(length);
             let end = end.clamp(start, length);
-            let mut next = String::with_capacity(draft.len() + 1);
+            let mut next_plain = String::with_capacity(plain.len());
             for grapheme in &graphemes[..start] {
-                next.push_str(grapheme);
+                next_plain.push_str(grapheme);
             }
-            next.push('\n');
             for grapheme in &graphemes[end..] {
-                next.push_str(grapheme);
+                next_plain.push_str(grapheme);
             }
+            let removed = end - start;
+            if removed > 0 {
+                offsets.retain_mut(|offset| {
+                    if *offset <= start {
+                        true
+                    } else if *offset >= end {
+                        *offset -= removed;
+                        true
+                    } else {
+                        *offset = start;
+                        true
+                    }
+                });
+            }
+            offsets.push(start);
+            offsets.sort_unstable();
+            let plain_graphemes = line_break_graphemes(&next_plain);
+            let next = line_break_render(&plain_graphemes, &offsets);
+            let caret = line_break_rich_index(&offsets, start);
+            state.composer_line_break = Some(ComposerLineBreakPending {
+                key: state.draft_key(),
+                plain: next_plain,
+                newline_offsets: offsets,
+                rich: next.clone(),
+            });
             state.composer_content = crate::composer_decorations::Content::with_text(&next);
             state
                 .composer_content
-                .move_to(message_body::editor_cursor_at(&next, start + 1));
+                .move_to(message_body::editor_cursor_at(&next, caret));
             let task = update_inner(state, AppMessage::DraftChanged(next));
             Task::batch([
                 task,
@@ -35706,6 +35851,27 @@ mod tests {
             history_message_scroll_target(&heights, 6, &viewport, 20.0, 0.0),
             Some(428.0)
         );
+    }
+
+    #[test]
+    fn queued_plain_keys_after_shift_enter_keep_the_break_and_caret() {
+        let mut state = TeamsApp::from_client_id(String::new());
+        let _ = update_inner(&mut state, AppMessage::DraftChanged("abcd".into()));
+        let _ = update_inner(&mut state, AppMessage::ComposerLineBreak(Some((2, 2))));
+        assert_eq!(state.draft, "ab\ncd");
+        assert!(state.composer_uses_editor());
+
+        // The old single-line input still emits values based on "abcd".
+        let _ = update_inner(&mut state, AppMessage::DraftChanged("abXcd".into()));
+        assert_eq!(state.draft, "ab\nXcd");
+        assert_eq!(state.composer_content.text(), "ab\nXcd");
+        let _ = update_inner(&mut state, AppMessage::DraftChanged("abXYcd".into()));
+        assert_eq!(state.draft, "ab\nXYcd");
+        let _ = update_inner(&mut state, AppMessage::DraftChanged("abXcd".into()));
+        assert_eq!(state.draft, "ab\nXcd");
+        let _ = update_inner(&mut state, AppMessage::DraftChanged("abcd".into()));
+        assert_eq!(state.draft, "ab\ncd");
+        assert_eq!(state.composer_content.text(), "ab\ncd");
     }
 
     #[test]
