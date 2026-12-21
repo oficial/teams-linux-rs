@@ -6294,6 +6294,14 @@ impl TeamsApp {
             || typography::contains_color_emoji(&self.draft)
     }
 
+    /// The composer input widget lives in the `controls` row while compact and
+    /// moves into the `compose` column once expanded. Iced reconciles widget
+    /// state by tree position, so any change here recreates the editor state
+    /// (including its focus).
+    fn composer_expanded(&self) -> bool {
+        self.formatting_open || self.draft.contains('\n') || self.active_reply_target().is_some()
+    }
+
     fn active_formatting(&self) -> message_body::ComposerFormatting {
         self.draft_key()
             .and_then(|key| self.draft_formatting.get(&key).cloned())
@@ -6443,6 +6451,23 @@ impl TeamsApp {
 
     fn composer_focus(&self) -> Task<AppMessage> {
         iced::widget::operation::focus(self.composer_focus_id())
+    }
+
+    /// Restores focus and caret after the composer widget changed position or
+    /// kind in the view tree, so the new widget node receives keyboard input.
+    fn composer_layout_focus(&self) -> Task<AppMessage> {
+        if self.composer_uses_editor() {
+            iced::widget::operation::focus(composer_frame::RICH_EDITOR)
+        } else {
+            let selection = self.selected_draft_range().unwrap_or_else(|| {
+                let length =
+                    unicode_segmentation::UnicodeSegmentation::graphemes(self.draft.as_str(), true)
+                        .count();
+                let caret = self.mention_composer.caret.min(length);
+                (caret, caret)
+            });
+            self.restore_composer_selection(selection)
+        }
     }
 
     fn confirm_send(&mut self) {
@@ -10833,7 +10858,7 @@ impl TeamsApp {
         };
         let important = self.draft_importance() == ost::api::MessageImportance::High;
         let quote_compose=self.active_reply_target().is_some();
-        let expanded = self.formatting_open || quote_compose || self.draft.contains('\n');
+        let expanded = self.composer_expanded();
         let extra_height = if has_pictures {
             230.0
         } else if has_document || preparing_document {
@@ -17427,20 +17452,12 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             });
             let _ = update_inner(state, AppMessage::CloseMessageMenu);
             state.status.clear();
-            if state.formatting_open {
-                iced::widget::operation::focus("message-composer-rich")
-            } else {
-                iced::widget::operation::focus("message-composer")
-            }
+            state.composer_layout_focus()
         }
         AppMessage::ClearChannelReplyTarget => {
             state.channel_reply_target = None;
             state.status.clear();
-            if state.formatting_open {
-                iced::widget::operation::focus("message-composer-rich")
-            } else {
-                iced::widget::operation::focus("message-composer")
-            }
+            state.composer_layout_focus()
         }
         AppMessage::ToggleChannelThread(root_message_id) => {
             if state.section != Section::Teams
@@ -25991,6 +26008,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                 state.record_draft_undo();
             }
             let was_editor=state.composer_uses_editor();
+            let was_expanded = state.composer_expanded();
             if let Some(key) = state.draft_key() {
                 state
                     .draft_formatting
@@ -26009,12 +26027,15 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             state.mention_composer.caret=mention_caret;
             let mention_task=sync_composer_mentions(state);
             let now_editor = state.composer_uses_editor();
+            let now_expanded = state.composer_expanded();
             let focus=if !was_editor && now_editor {
                 state.composer_content=crate::composer_decorations::Content::with_text(&state.draft);
                 state.composer_content.move_to(message_body::editor_cursor_at(&state.draft,mention_caret));
                 iced::widget::operation::focus("message-composer-rich")
             }else if was_editor && !now_editor {
                 state.restore_composer_selection((mention_caret, mention_caret))
+            }else if was_expanded != now_expanded {
+                state.composer_layout_focus()
             }else{Task::none()};
             state.draft_selection = None;
             state.link_target = None;
@@ -26068,6 +26089,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                 return Task::batch([mention_task, focus]);
             }
             let previous = state.draft.clone();
+            let was_expanded = state.composer_expanded();
             let key_before_edit = state.draft_key();
             let active_marks = key_before_edit
                 .as_ref()
@@ -26138,6 +26160,8 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             let mention_task=sync_composer_mentions(state);
             let focus = if !state.composer_uses_editor() {
                 state.restore_composer_selection(range)
+            } else if was_expanded != state.composer_expanded() {
+                state.composer_layout_focus()
             } else {
                 Task::none()
             };
@@ -27367,9 +27391,10 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                 Task::none()
             };
             // Clearing the quote can drop the composer back to the plain
-            // input; hand focus over so typing continues without a click.
-            if reply_cleared && !state.composer_uses_editor() {
-                Task::batch([scroll, state.composer_focus()])
+            // input or move the rich editor back into the compact row; hand
+            // focus over so typing continues without a click.
+            if reply_cleared {
+                Task::batch([scroll, state.composer_layout_focus()])
             } else {
                 scroll
             }
@@ -27420,8 +27445,8 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             } else {
                 Task::none()
             };
-            if reply_cleared && !state.composer_uses_editor() {
-                Task::batch([scroll, state.composer_focus()])
+            if reply_cleared {
+                Task::batch([scroll, state.composer_layout_focus()])
             } else {
                 scroll
             }
@@ -35957,6 +35982,52 @@ mod tests {
         assert!(!state.composer_uses_editor());
         assert_eq!(state.mention_composer.caret, 2);
         assert_eq!(emoji_handoff.units(), 2);
+    }
+
+    #[test]
+    fn first_line_break_in_single_line_rich_editor_refocuses_the_moved_editor() {
+        let mut state = TeamsApp::from_client_id(String::new());
+        state.demo_mode = true;
+        state.preferences.enter_sends = true;
+
+        // An @ or a color emoji already forces the rich editor while the draft
+        // is still single-line, so it sits inside the compact controls row.
+        let _ = update(&mut state, AppMessage::DraftChanged("@Ana oi".into()));
+        assert!(state.composer_uses_editor());
+        assert!(!state.composer_expanded());
+        state.composer_content.move_to(message_body::editor_cursor_at(&state.draft, 7));
+        let inserted = update(
+            &mut state,
+            AppMessage::DraftAction(text_editor::Action::Edit(text_editor::Edit::Enter)),
+        );
+        assert_eq!(state.draft, "@Ana oi\n");
+        assert!(state.composer_uses_editor());
+        assert!(state.composer_expanded());
+        assert!(
+            inserted.units() > 0,
+            "moving the rich editor from the controls row into the compose column must refocus it"
+        );
+
+        // The reverse move (deleting the last newline while a color emoji keeps
+        // the rich editor active) must refocus the compact-row editor too.
+        let _ = update(&mut state, AppMessage::DraftChanged("Oi👍".into()));
+        assert!(state.composer_uses_editor());
+        assert!(!state.composer_expanded());
+        state.composer_content.move_to(message_body::editor_cursor_at(&state.draft, 3));
+        let rich_break = update(
+            &mut state,
+            AppMessage::DraftAction(text_editor::Action::Edit(text_editor::Edit::Enter)),
+        );
+        assert_eq!(state.draft, "Oi👍\n");
+        assert_eq!(rich_break.units(), 1);
+        let compact = update(
+            &mut state,
+            AppMessage::DraftAction(text_editor::Action::Edit(text_editor::Edit::Backspace)),
+        );
+        assert_eq!(state.draft, "Oi👍");
+        assert!(state.composer_uses_editor());
+        assert!(!state.composer_expanded());
+        assert_eq!(compact.units(), 1);
     }
 
     #[test]
