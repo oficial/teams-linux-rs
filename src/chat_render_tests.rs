@@ -1473,3 +1473,84 @@ fn emoji_ink_offset(rgba: &[u8], width: u32, height: u32, zoom: f32) -> (f32, f3
         (center_y - height as f32 / 2.0) / zoom,
     )
 }
+
+#[test]
+fn focus_stays_in_the_composer_after_sending_a_plain_message() {
+    use iced::keyboard::{self, Key, Location, Modifiers, key::{Code, Named, Physical}};
+
+    let renderer = headless_renderer();
+    let mut state = TeamsApp::from_client_id(String::new());
+    state.load_demo_data();
+    state.drafts_loaded = true;
+    state.preferences.enter_sends = true;
+    let size = Size::new(1024, 720);
+    let viewport = Rectangle::with_size(Size::new(size.width as f32, size.height as f32));
+    let limits = layout::Limits::new(Size::ZERO, Size::new(size.width as f32, size.height as f32));
+    let mut tree = Tree::empty();
+    let press = |key: Key, physical: Code, text: Option<&str>| {
+        iced::Event::Keyboard(keyboard::Event::KeyPressed {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: Physical::Code(physical),
+            location: Location::Standard,
+            modifiers: Modifiers::empty(),
+            text: text.map(Into::into),
+            repeat: false,
+        })
+    };
+
+    let _ = update_inner(&mut state, AppMessage::DraftChanged("Oi".into()));
+    assert!(!state.composer_uses_editor());
+    {
+        let mut element = view_impl(&state);
+        tree.diff(element.as_widget());
+        let node = element.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        let mut focus = widget::operation::focusable::focus(widget::Id::new(composer_frame::TEXT_INPUT));
+        element.as_widget_mut().operate(&mut tree, Layout::new(&node), &renderer, &mut focus);
+    }
+
+    let mut messages = Vec::new();
+    {
+        let mut element = view_impl(&state);
+        tree.diff(element.as_widget());
+        let node = element.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        let mut shell = iced::advanced::Shell::new(&mut messages);
+        element.as_widget_mut().update(
+            &mut tree,
+            &press(Key::Named(Named::Enter), Code::Enter, None),
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut shell,
+            &viewport,
+        );
+    }
+    assert!(messages.iter().any(|message| matches!(message, AppMessage::SendMessage)));
+    for message in messages {
+        let _ = update_inner(&mut state, message);
+    }
+    assert!(state.draft.is_empty());
+
+    let mut messages = Vec::new();
+    {
+        let mut element = view_impl(&state);
+        tree.diff(element.as_widget());
+        let node = element.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        let mut shell = iced::advanced::Shell::new(&mut messages);
+        element.as_widget_mut().update(
+            &mut tree,
+            &press(Key::Character("x".into()), Code::KeyX, Some("x")),
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut shell,
+            &viewport,
+        );
+    }
+    for message in messages {
+        let _ = update_inner(&mut state, message);
+    }
+    assert_eq!(state.draft, "x", "typing must continue without clicking the composer again");
+}

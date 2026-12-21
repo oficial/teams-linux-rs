@@ -5318,6 +5318,7 @@ impl TeamsApp {
             upload_task,
             scroll_to_latest(),
             Task::done(AppMessage::ComposerSettled),
+            self.composer_focus(),
         ])
     }
 
@@ -6412,6 +6413,22 @@ impl TeamsApp {
         }
     }
 
+    /// The composer swaps between the rich editor and the plain input as the
+    /// draft empties. Clearing a sent message flips that choice, so the update
+    /// must refocus whichever widget the next view builds or the keyboard
+    /// stays dead until the user clicks the box again.
+    fn composer_focus_id(&self) -> &'static str {
+        if self.composer_uses_editor() {
+            composer_frame::RICH_EDITOR
+        } else {
+            composer_frame::TEXT_INPUT
+        }
+    }
+
+    fn composer_focus(&self) -> Task<AppMessage> {
+        iced::widget::operation::focus(self.composer_focus_id())
+    }
+
     fn confirm_send(&mut self) {
         if let Some(attempt) = self.pending_send.take() {
             self.retry_sends.remove(&attempt.conversation);
@@ -6633,32 +6650,38 @@ impl TeamsApp {
         }
     }
 
-    fn restore_unedited_composer(&mut self) {
+    /// Returns true when the failed message was put back in the visible
+    /// composer (which may swap its widget and need focus restored).
+    fn restore_unedited_composer(&mut self) -> bool {
         let Some(attempt) = self.pending_send.as_ref() else {
-            return;
+            return false;
         };
         let key = attempt.conversation.clone();
         let revision = self.draft_versions.get(&key).copied().unwrap_or(0);
         if revision != self.pending_cleared_revision {
-            return;
+            return false;
         }
         if self.pending_importance == ost::api::MessageImportance::High {
             self.important_drafts.insert(key.clone());
         }
         let content = attempt.content.clone();
         if content.is_empty() {
-            return;
+            return false;
         }
         if self.drafts.get(&key).is_none() {
             self.drafts.insert(key.clone(), content.clone());
         }
-        if self.draft_key().as_deref() == Some(key.as_str()) && self.draft.is_empty() {
+        let restored = if self.draft_key().as_deref() == Some(key.as_str()) && self.draft.is_empty() {
             self.draft = content;
             self.composer_content = crate::composer_decorations::Content::with_text(&self.draft);
             self.composer_superseded = None;
             self.remember_draft();
-        }
+            true
+        } else {
+            false
+        };
         self.mark_drafts_dirty();
+        restored
     }
 
     fn new() -> Self {
@@ -19181,6 +19204,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             else {
                 return Task::none();
             };
+            let mut refocus = false;
             match result {
                 Ok(sent) => {
                     for picture in &sent.pictures {
@@ -19256,6 +19280,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                             && state.draft.is_empty()
                         {
                             state.draft = pending.caption;
+                            refocus = true;
                             if state.composer_uses_editor() {
                                 state.composer_content =
                                     crate::composer_decorations::Content::with_text(&state.draft);
@@ -19279,7 +19304,11 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                     state.mark_drafts_dirty();
                 }
             }
-            Task::none()
+            if refocus {
+                state.composer_focus()
+            } else {
+                Task::none()
+            }
         }
         AppMessage::FocusSearch => iced::widget::operation::focus("conversation-search"),
         AppMessage::DismissGlobalSearch => {
@@ -26893,7 +26922,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                 return Task::batch([
                     scroll_to_latest(),
                     Task::done(AppMessage::ComposerSettled),
-                    iced::widget::operation::focus(focus),
+                    state.composer_focus(),
                 ]);
             }
             if state.section == Section::Teams {
@@ -26944,11 +26973,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                     ),
                     scroll_to_latest(),
                     Task::done(AppMessage::ComposerSettled),
-                    iced::widget::operation::focus(if state.composer_uses_editor() {
-                        composer_frame::RICH_EDITOR
-                    } else {
-                        composer_frame::TEXT_INPUT
-                    }),
+                    state.composer_focus(),
                 ]);
             }
 
@@ -27017,11 +27042,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                 ),
                 scroll_to_latest(),
                 Task::done(AppMessage::ComposerSettled),
-                iced::widget::operation::focus(if state.composer_uses_editor() {
-                    composer_frame::RICH_EDITOR
-                } else {
-                    composer_frame::TEXT_INPUT
-                }),
+                state.composer_focus(),
             ])
         }
         AppMessage::ComposerSettled => {
@@ -27177,23 +27198,36 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             state.status.clear();
             state.confirm_send();
             state.mark_drafts_dirty();
-            if state.reply_target.as_ref().is_some_and(|target| {
+            let reply_cleared = if state.reply_target.as_ref().is_some_and(|target| {
                 target.conversation_id == chat_id
                     && message.reply_to.as_deref() == Some(target.message_id.as_str())
             }) {
                 state.reply_target = None;
-            }
+                true
+            } else {
+                false
+            };
             if let Some(chat) = state.chats.iter_mut().find(|chat| chat.id == chat_id) {
                 chat.preview = graph::conversation_preview(chat.is_group, Some(&state.user_name), &message.body, &state.user_name);
             }
-            if state.selected_chat.as_deref() == Some(chat_id.as_str()) {
+            let scroll = if state.selected_chat.as_deref() == Some(chat_id.as_str()) {
                 merge_messages(&mut state.messages, vec![message]);
                 if state.shows_chat_conversation() {
                     state.follow_tail = true;
-                    return scroll_to_latest();
+                    scroll_to_latest()
+                } else {
+                    Task::none()
                 }
+            } else {
+                Task::none()
+            };
+            // Clearing the quote can drop the composer back to the plain
+            // input; hand focus over so typing continues without a click.
+            if reply_cleared && !state.composer_uses_editor() {
+                Task::batch([scroll, state.composer_focus()])
+            } else {
+                scroll
             }
-            Task::none()
         }
         AppMessage::MessageSent(_, Err(error)) => {
             if let Some(client_id) = state
@@ -27204,10 +27238,14 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                 state.discard_unconfirmed_outgoing(&client_id);
             }
             state.sending_message = false;
-            state.restore_unedited_composer();
+            let focus = if state.restore_unedited_composer() {
+                state.composer_focus()
+            } else {
+                Task::none()
+            };
             state.pending_send = None;
             state.status = error;
-            Task::none()
+            focus
         }
         AppMessage::ChannelMessageSent(team_id, channel_id, Ok((session, message))) => {
             state.sending_message = false;
@@ -27215,22 +27253,33 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             state.confirm_send();
             state.mark_drafts_dirty();
             state.status.clear();
-            if state.channel_reply_target.as_ref().is_some_and(|target| {
+            let reply_cleared = if state.channel_reply_target.as_ref().is_some_and(|target| {
                 target.team_id == team_id
                     && target.channel_id == channel_id
                     && message.reply_to.as_deref() == Some(target.root_message_id.as_str())
             }) {
                 state.channel_reply_target = None;
-            }
-            if state.selected_team.as_deref() == Some(team_id.as_str())
+                true
+            } else {
+                false
+            };
+            let scroll = if state.selected_team.as_deref() == Some(team_id.as_str())
                 && state.selected_channel.as_deref() == Some(channel_id.as_str())
             {
                 merge_messages(&mut state.channel_messages, vec![message]);
                 if state.section == Section::Teams {
-                    return scroll_to_latest();
+                    scroll_to_latest()
+                } else {
+                    Task::none()
                 }
+            } else {
+                Task::none()
+            };
+            if reply_cleared && !state.composer_uses_editor() {
+                Task::batch([scroll, state.composer_focus()])
+            } else {
+                scroll
             }
-            Task::none()
         }
         AppMessage::ChannelMessageSent(_, _, Err(error)) => {
             if let Some(client_id) = state
@@ -27241,10 +27290,14 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                 state.discard_unconfirmed_outgoing(&client_id);
             }
             state.sending_message = false;
-            state.restore_unedited_composer();
+            let focus = if state.restore_unedited_composer() {
+                state.composer_focus()
+            } else {
+                Task::none()
+            };
             state.pending_send = None;
             state.status = error;
-            Task::none()
+            focus
         }
         AppMessage::SignOut => {
             if let Some(client)=state.native_call.take(){client.cancel();}
@@ -34758,6 +34811,58 @@ mod tests {
         state.confirm_send();
         assert!(state.draft.is_empty());
         assert!(!state.draft_formatting.contains_key(&key));
+    }
+
+    #[test]
+    fn sending_from_the_rich_editor_refocuses_the_plain_composer() {
+        let mut state = TeamsApp::from_client_id(String::new());
+        state.load_demo_data();
+        state.preferences.enter_sends = true;
+        let _ = update_inner(&mut state, AppMessage::DraftChanged("@Ana oi".into()));
+        assert!(state.composer_uses_editor(), "an @ switches the composer to the rich editor");
+        let task = update_inner(&mut state, AppMessage::SendMessage);
+        assert!(state.draft.is_empty());
+        assert!(!state.composer_uses_editor(), "the empty composer goes back to the plain input");
+        assert_eq!(state.composer_focus_id(), composer_frame::TEXT_INPUT);
+        assert!(task.units() > 0, "the widget swap must schedule focus for the next view");
+    }
+
+    #[test]
+    fn confirming_a_quote_reply_refocuses_the_plain_composer() {
+        let mut state = TeamsApp::from_client_id(String::new());
+        state.demo_mode = false;
+        state.preferences.enter_sends = true;
+        state.session = Some(TeamsSession::test_fixture());
+        state.section = Section::Chats;
+        state.selected_chat = Some("chat-ana".into());
+        state.reply_target = Some(ReplyTarget {
+            conversation_id: "chat-ana".into(),
+            message_id: "42".into(),
+            author: "Ana".into(),
+            excerpt: "Oi".into(),
+            context: None,
+        });
+        assert!(state.composer_uses_editor(), "quoting keeps the rich editor open");
+        let task = update_inner(
+            &mut state,
+            AppMessage::MessageSent(
+                "chat-ana".into(),
+                Ok((
+                    TeamsSession::test_fixture(),
+                    GraphMessage {
+                        id: "99".into(),
+                        reply_to: Some("42".into()),
+                        body: "Resposta".into(),
+                        is_mine: true,
+                        ..Default::default()
+                    },
+                )),
+            ),
+        );
+        assert!(state.reply_target.is_none());
+        assert!(!state.composer_uses_editor());
+        assert_eq!(state.composer_focus_id(), composer_frame::TEXT_INPUT);
+        assert!(task.units() > 0, "dropping the quote must focus the replaced composer");
     }
 
     #[test]
