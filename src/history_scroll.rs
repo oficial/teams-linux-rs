@@ -6,6 +6,10 @@ use iced::advanced::{
 };
 use iced::{Element, Length, Rectangle, Size, Vector};
 
+/// Iced maps one wheel line to 60 px; the message history scrolls 20% faster
+/// (72 px per line). Pixel deltas from precision touchpads stay 1:1.
+const WHEEL_SPEEDUP: f32 = 1.2;
+
 pub fn view<'a, Message: 'a, Theme: 'a, R: renderer::Renderer + 'a>(
     inner: impl Into<Element<'a, Message, Theme, R>>,
     context: String,
@@ -97,6 +101,21 @@ impl<Message, Theme, R: renderer::Renderer> Widget<Message, Theme, R>
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
+        let scaled;
+        let event = match event {
+            iced::Event::Mouse(mouse::Event::WheelScrolled {
+                delta: mouse::ScrollDelta::Lines { x, y },
+            }) => {
+                scaled = iced::Event::Mouse(mouse::Event::WheelScrolled {
+                    delta: mouse::ScrollDelta::Lines {
+                        x: x * WHEEL_SPEEDUP,
+                        y: y * WHEEL_SPEEDUP,
+                    },
+                });
+                &scaled
+            }
+            event => event,
+        };
         self.inner.as_widget_mut().update(
             &mut tree.children[0],
             event,
@@ -312,6 +331,26 @@ mod tests {
             &layout::Limits::new(Size::ZERO, Size::new(200.0, 100.0)),
         )
     }
+    fn wheel(
+        element: &mut Element<'_, (), Theme, ()>,
+        tree: &mut Tree,
+        node: &layout::Node,
+        delta: mouse::ScrollDelta,
+    ) {
+        let mut messages = Vec::new();
+        let mut shell = Shell::new(&mut messages);
+        let mut clipboard = advanced::clipboard::Null;
+        element.as_widget_mut().update(
+            tree,
+            &iced::Event::Mouse(mouse::Event::WheelScrolled { delta }),
+            Layout::new(node),
+            mouse::Cursor::Available(Point::new(50.0, 50.0)),
+            &(),
+            &mut clipboard,
+            &mut shell,
+            &Rectangle::with_size(Size::new(200.0, 100.0)),
+        );
+    }
     #[test]
     fn native_scrollbar_opens_at_tail_after_load_and_does_not_fight_manual_wheel() {
         let mut loading = panel("a", true, 20.0);
@@ -352,6 +391,42 @@ mod tests {
         let node = layout_panel(&mut back, &mut tree);
         assert_eq!(position(&mut back, &mut tree, &node), (2900.0, 2900.0));
     }
+    #[test]
+    fn wheel_lines_scroll_twenty_percent_faster_and_pixels_stay_precise() {
+        let mut history = panel("speed", false, 3000.0);
+        let mut tree = Tree::new(history.as_widget());
+        let node = layout_panel(&mut history, &mut tree);
+        assert_eq!(position(&mut history, &mut tree, &node).0, 2900.0);
+
+        // One wheel line: 60 px * 1.2 = 72 px instead of Iced's default 60 px.
+        wheel(
+            &mut history,
+            &mut tree,
+            &node,
+            mouse::ScrollDelta::Lines { x: 0.0, y: 1.0 },
+        );
+        let after_line = position(&mut history, &mut tree, &node).0;
+        assert!(
+            (after_line - 2828.0).abs() < 0.01,
+            "a wheel line should move 72 px, got {}",
+            2900.0 - after_line
+        );
+
+        // Precision touchpad pixel deltas are not rescaled.
+        wheel(
+            &mut history,
+            &mut tree,
+            &node,
+            mouse::ScrollDelta::Pixels { x: 0.0, y: 100.0 },
+        );
+        let after_pixels = position(&mut history, &mut tree, &node).0;
+        assert!(
+            (after_pixels - 2728.0).abs() < 0.01,
+            "pixel scrolling should stay 1:1, got {}",
+            after_line - after_pixels
+        );
+    }
+
     #[test]
     fn ready_layout_follows_late_media_geometry_until_the_user_scrolls() {
         let mut initial = panel("a", false, 3000.0);
