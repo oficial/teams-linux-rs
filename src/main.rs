@@ -3403,6 +3403,23 @@ fn read_candidate_id(messages: &[GraphMessage], at_bottom: bool, loading: bool) 
         .map(|message| message.id.clone())
 }
 
+/// The directory may know a newer final message whose event type the history
+/// projection hides (e.g. a call event). Prefer that server id when the loaded
+/// history is behind the summary, so marking read advances past the hidden tail.
+fn read_candidate_for_chat(state: &TeamsApp, chat_id: &str) -> Option<String> {
+    let loaded = read_candidate_id(&state.messages, true, state.loading_messages);
+    if chat_history_behind_summary(state, chat_id) {
+        state
+            .chats
+            .iter()
+            .find(|chat| chat.id == chat_id)
+            .and_then(|chat| chat.last_message_id.clone())
+            .or(loaded)
+    } else {
+        loaded
+    }
+}
+
 fn mark_chat_read_task(state: &mut TeamsApp, chat_id: &str) -> Task<AppMessage> {
     if state.startup_read_hold.as_deref() == Some(chat_id) {
         return Task::none();
@@ -3415,7 +3432,7 @@ fn mark_chat_read_task(state: &mut TeamsApp, chat_id: &str) -> Task<AppMessage> 
     {
         return Task::none();
     }
-    let Some(message_id) = read_candidate_id(&state.messages, true, state.loading_messages) else {
+    let Some(message_id) = read_candidate_for_chat(state, chat_id) else {
         return Task::none();
     };
     let activity_read_task = mark_chat_activities_read_task(state, chat_id);
@@ -15339,6 +15356,38 @@ fn record_successful_chat_read(state: &mut TeamsApp, chat_id: &str, message_id: 
     state.realtime_chat_dirty = true;
     if let Some(chat) = state.chats.iter_mut().find(|chat| chat.id == chat_id) {
         chat.unread = Some(state.manual_unread.contains_key(chat_id));
+        chat.read_frontier = Some(message_id.to_owned());
+    }
+}
+
+/// True when a locally acknowledged read frontier covers the server's latest
+/// message id. Chat-service message ids are numeric epoch milliseconds; fall
+/// back to exact equality for non-numeric ids.
+fn read_frontier_covers(read: &str, latest: &str) -> bool {
+    match (read.parse::<u64>(), latest.parse::<u64>()) {
+        (Ok(read), Ok(latest)) => read >= latest,
+        _ => read == latest,
+    }
+}
+
+/// A directory refresh that started after a successful local read can still
+/// carry the old server dot. Keep the chat read while the server's latest
+/// message is already covered by the frontier acknowledged by the service.
+fn preserve_locally_read_chats(state: &mut TeamsApp) {
+    for chat in &mut state.chats {
+        if chat.unread != Some(true) || state.manual_unread.contains_key(&chat.id) {
+            continue;
+        }
+        let Some(latest_id) = chat.last_message_id.as_deref() else {
+            continue;
+        };
+        let Some(frontier) = state.read_frontiers.get(&chat.id).cloned() else {
+            continue;
+        };
+        if read_frontier_covers(&frontier, latest_id) {
+            chat.unread = Some(false);
+            chat.read_frontier = Some(frontier);
+        }
     }
 }
 
@@ -20153,6 +20202,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                         loaded.chats,
                         state.selected_chat.as_deref(),
                     );
+                    preserve_locally_read_chats(state);
                     sync_active_calls_from_chats(state);
                     state.sync_failures = 0;
                     if state.shows_chat_conversation()
@@ -38805,6 +38855,79 @@ mod tests {
             read_candidate_id(&messages, true, false).as_deref(),
             Some("message-1")
         );
+    }
+
+    #[test]
+    fn hidden_directory_tail_advances_chat_read_frontier() {
+        let mut state = TeamsApp::from_client_id(String::new());
+        state.demo_mode = true;
+        state.section = Section::Chats;
+        state.window_focused = true;
+        state.follow_tail = true;
+        let chat_id = "19:meeting_YjJlMDZhMTctMWNiNy00MzJjLTg3MTAtOGNiZDUwMGRjMGUw@thread.v2";
+        state.selected_chat = Some(chat_id.into());
+        state.messages = vec![GraphMessage {
+            id: "1797605181139".into(),
+            timestamp: "2026-12-18T14:46:21.139Z".into(),
+            ..Default::default()
+        }];
+        state.chats.push(ChatSummary {
+            id: chat_id.into(),
+            title: "Encontro Mensal".into(),
+            is_group: true,
+            unread: Some(true),
+            last_message_time: Some("2026-12-18T15:18:34.200Z".into()),
+            last_message_id: Some("1797953334200".into()),
+            ..Default::default()
+        });
+        state
+            .read_frontiers
+            .insert(chat_id.into(), "1797605181139".into());
+        let _ = mark_chat_read_task(&mut state, chat_id);
+        assert_eq!(
+            state.read_frontiers.get(chat_id).map(String::as_str),
+            Some("1797953334200")
+        );
+    }
+
+    #[test]
+    fn stale_directory_refresh_keeps_locally_read_chat_clear() {
+        let mut state = TeamsApp::from_client_id(String::new());
+        state.chats = vec![
+            ChatSummary {
+                id: "chat-read".into(),
+                unread: Some(true),
+                last_message_id: Some("200".into()),
+                read_frontier: Some("100".into()),
+                ..Default::default()
+            },
+            ChatSummary {
+                id: "chat-new".into(),
+                unread: Some(true),
+                last_message_id: Some("300".into()),
+                ..Default::default()
+            },
+            ChatSummary {
+                id: "chat-stale-server".into(),
+                unread: Some(true),
+                last_message_id: Some("150".into()),
+                ..Default::default()
+            },
+        ];
+        state
+            .read_frontiers
+            .insert("chat-read".into(), "200".into());
+        state
+            .read_frontiers
+            .insert("chat-new".into(), "200".into());
+        state
+            .read_frontiers
+            .insert("chat-stale-server".into(), "200".into());
+        preserve_locally_read_chats(&mut state);
+        assert_eq!(state.chats[0].unread, Some(false));
+        assert_eq!(state.chats[0].read_frontier.as_deref(), Some("200"));
+        assert_eq!(state.chats[1].unread, Some(true));
+        assert_eq!(state.chats[2].unread, Some(false));
     }
 
     #[test]

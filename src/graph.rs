@@ -22,6 +22,8 @@ pub struct ChatSummary {
     pub subtitle: String,
     pub preview: String,
     pub last_message_time: Option<String>,
+    /// Server id of the conversation's latest message from the directory.
+    pub last_message_id: Option<String>,
     /// Ownership is established from the message sender MRI, never its name.
     pub last_message_is_mine: Option<bool>,
     pub person_id: Option<String>,
@@ -215,6 +217,7 @@ pub fn self_chat_summary(owner: &str, own_name: &str) -> ChatSummary {
         is_group: false,
         group_avatar: Default::default(),
         last_message_time: None,
+        last_message_id: None,
         last_message_is_mine: None,
         muted: None,
         hidden: Some(false),
@@ -1791,6 +1794,7 @@ where
         is_group: false,
         group_avatar: Default::default(),
         last_message_time: None,
+        last_message_id: None,
         last_message_is_mine: None,
         muted: None,
         hidden: None,
@@ -2099,6 +2103,7 @@ where
         is_group: true,
         group_avatar: Default::default(),
         last_message_time: None,
+        last_message_id: None,
         last_message_is_mine: None,
         muted: None,
         hidden: None,
@@ -3090,6 +3095,7 @@ fn chat_summary(chat: ost::api::ChatInfo, owner: &str, own_name: &str) -> ChatSu
             }
         },
         last_message_time: chat.last_message_time,
+        last_message_id: chat.last_message_id,
         last_message_is_mine: mine,
         muted: chat.muted,
         hidden: chat.hidden,
@@ -4729,7 +4735,7 @@ mod tests {
         let info = |sender: Option<&str>| ost::api::ChatInfo {
             id: "chat".into(), name: "Chat".into(), peer_name_verified: false,
             is_group: false, picture: None, is_meeting: false, active_call: None, has_thread_properties: false, has_pinned_items_property: false, pinned_items: vec![], muted: None,
-            hidden: None, unread: None, read_horizon: None, last_message_time: None,
+            hidden: None, unread: None, read_horizon: None, last_message_id: None, last_message_time: None,
             last_message_sender: Some("Identical display name".into()),
             last_message_sender_mri: sender.map(str::to_owned), last_message_preview: None,
         };
@@ -4744,7 +4750,7 @@ mod tests {
         let info = |sender: Option<&str>, group: bool| ost::api::ChatInfo {
             id: "chat".into(), name: "Chat".into(), peer_name_verified: false,
             is_group: group, picture: None, is_meeting: false, active_call: None, has_thread_properties: false, has_pinned_items_property: false, pinned_items: vec![], muted: None,
-            hidden: None, unread: None, read_horizon: None, last_message_time: None,
+            hidden: None, unread: None, read_horizon: None, last_message_id: None, last_message_time: None,
             last_message_sender: Some("Nome Da Conta".into()),
             last_message_sender_mri: sender.map(str::to_owned),
             last_message_preview: Some("tá usando?".into()),
@@ -4784,6 +4790,7 @@ mod tests {
             hidden: None,
             unread: None,
             read_horizon: Some(horizon.into()),
+            last_message_id: Some("m-new".into()),
             last_message_time: Some(time.into()),
             last_message_sender: Some("Ana".into()),
             last_message_sender_mri: Some(sender.into()),
@@ -4794,6 +4801,7 @@ mod tests {
         let newer = chat_summary(info(horizon, "2023-11-14T22:14:20Z", peer, "Oi"), owner, "Me");
         assert_eq!(newer.unread, Some(true));
         assert_eq!(newer.read_frontier.as_deref(), Some("m-old"));
+        assert_eq!(newer.last_message_id.as_deref(), Some("m-new"));
         let older = chat_summary(info(horizon, "2023-11-14T22:12:00Z", peer, "Oi"), owner, "Me");
         assert_eq!(older.unread, Some(false));
         let mine = chat_summary(info(horizon, "2023-11-14T22:14:20Z", "8:orgid:11111111-1111-1111-1111-111111111111", "Oi"), owner, "Me");
@@ -4825,6 +4833,7 @@ mod tests {
             hidden: None,
             unread: None,
             read_horizon: None,
+            last_message_id: None,
             last_message_time: None,
             last_message_sender: Some("Rafael".into()),
             last_message_sender_mri: Some(format!("8:orgid:{owner}")),
@@ -5264,6 +5273,7 @@ mod tests {
                 last_message_preview: Some("Minha anotação".into()),
                 last_message_sender: Some("Alex Silva".into()),
                 last_message_sender_mri: Some(format!("8:orgid:{owner}")),
+                last_message_id: Some("1797000000000".into()),
                 last_message_time: Some("2026-11-30T10:00:00Z".into()),
                 muted: None,
                 hidden: Some(false),

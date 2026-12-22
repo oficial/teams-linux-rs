@@ -38,6 +38,9 @@ pub struct CachedChat {
     pub hidden: Option<bool>,
     pub unread: Option<bool>,
     pub last_message_time: Option<String>,
+    /// Server id of the conversation's latest message; absent in old caches.
+    #[serde(default)]
+    pub last_message_id: Option<String>,
     pub read_frontier: Option<String>,
 }
 
@@ -80,6 +83,7 @@ impl CachedDirectory {
                 hidden: chat.hidden,
                 unread: chat.unread,
                 last_message_time: chat.last_message_time.clone(),
+                last_message_id: chat.last_message_id.clone(),
                 read_frontier: chat.read_frontier.clone(),
             })
             .collect();
@@ -105,6 +109,7 @@ impl CachedDirectory {
                 subtitle: String::new(),
                 preview: String::new(),
                 last_message_time: chat.last_message_time,
+                last_message_id: chat.last_message_id,
                 last_message_is_mine: None,
                 person_id: chat.person_id,
                 is_group: chat.is_group,
@@ -262,6 +267,7 @@ mod tests {
             subtitle: "mensagem secreta".into(),
             preview: "conteúdo da mensagem".into(),
             last_message_time: Some("2026-12-16T12:00:00Z".into()),
+            last_message_id: Some("1797000000000".into()),
             last_message_is_mine: Some(true),
             person_id: Some("peer-id".into()),
             is_group: true,
@@ -300,6 +306,7 @@ mod tests {
         assert!(!raw.contains("conteúdo da mensagem"));
         let restored = loaded.into_chats();
         assert_eq!(restored[0].title, "Projeto");
+        assert_eq!(restored[0].last_message_id.as_deref(), Some("1797000000000"));
         assert!(restored[0].preview.is_empty());
         let _ = fs::remove_dir_all(root);
     }

@@ -1808,6 +1808,9 @@ pub struct ChatInfo {
     pub unread: Option<bool>,
     /// Per-user read marker (`properties.consumptionhorizon`) when returned.
     pub read_horizon: Option<String>,
+    /// Server id of the conversation's latest message, even when the history
+    /// projection hides that final event (for example a call event).
+    pub last_message_id: Option<String>,
     pub last_message_time: Option<String>,
     pub last_message_sender: Option<String>,
     pub last_message_sender_mri: Option<String>,
@@ -2757,6 +2760,7 @@ pub fn parse_created_chat(value: &serde_json::Value) -> Result<ChatInfo> {
         hidden: None,
         unread: None,
         read_horizon: None,
+        last_message_id: None,
         last_message_sender_mri: None,
         last_message_time: None,
         last_message_sender: None,
@@ -2912,6 +2916,7 @@ pub async fn create_one_to_one_chat_data(client: &TeamsClient, user: &str) -> Re
         hidden: None,
         unread: None,
         read_horizon: None,
+        last_message_id: None,
         last_message_sender_mri: None,
         last_message_time: None,
         last_message_sender: None,
@@ -3046,6 +3051,7 @@ pub async fn create_group_chat_data(
         hidden: None,
         unread: None,
         read_horizon: None,
+        last_message_id: None,
         last_message_sender_mri: None,
         last_message_time: None,
         last_message_sender: None,
@@ -3354,6 +3360,11 @@ fn conversation_info(conv: &Conversation, now_unix_secs: i64) -> Option<ChatInfo
         hidden: conv.properties.as_ref().and_then(conversation_hidden),
         unread: conv.show_red_dot.as_ref().and_then(Value::as_bool),
         read_horizon: conv.properties.as_ref().and_then(conversation_read_horizon),
+        last_message_id: last_message
+            .and_then(|msg| msg.id.as_deref())
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned),
         last_message_time: last_message
             .and_then(|msg| {
                 msg.original_arrival_time
@@ -5016,13 +5027,18 @@ mod tests {
     }
 
     #[test]
-    fn directory_exposes_last_message_sender_mri() {
+    fn conversation_exposes_last_message_sender_mri_and_id() {
         let conversation: Conversation = serde_json::from_value(serde_json::json!({
             "id": "chat-1",
-            "lastMessage": {"from": "https://example.test/v1/users/ME/contacts/8%3Aorgid%3A11111111-1111-1111-1111-111111111111"}
+            "lastMessage": {
+                "id": "1797950646742",
+                "from": "https://example.test/v1/users/ME/contacts/8%3Aorgid%3A11111111-1111-1111-1111-111111111111"
+            }
         })).unwrap();
-        assert_eq!(conversation_info(&conversation, 1_700_000_000).unwrap().last_message_sender_mri.as_deref(),
+        let info = conversation_info(&conversation, 1_700_000_000).unwrap();
+        assert_eq!(info.last_message_sender_mri.as_deref(),
             Some("8:orgid:11111111-1111-1111-1111-111111111111"));
+        assert_eq!(info.last_message_id.as_deref(), Some("1797950646742"));
     }
 
     #[test]
