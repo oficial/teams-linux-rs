@@ -20165,6 +20165,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                         && state.status == pending
                     {
                         state.status.clear();
+                    }
                     let mut post_refresh_tasks = Vec::new();
                     let identity_recovered = state.user_id.is_empty() && !loaded.user_id.is_empty();
                     if identity_recovered {
@@ -27106,11 +27107,6 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                 }
                 state.chat_render_revision = state.chat_render_revision.wrapping_add(1);
                 state.chat_list_revision = state.chat_list_revision.wrapping_add(1);
-                let focus = if state.composer_uses_editor() {
-                    composer_frame::RICH_EDITOR
-                } else {
-                    composer_frame::TEXT_INPUT
-                };
                 return Task::batch([
                     scroll_to_latest(),
                     Task::done(AppMessage::ComposerSettled),
@@ -31320,12 +31316,22 @@ mod tests {
             drop(update(&mut state, action));
             drop(update(&mut state, AppMessage::DraftAction(text_editor::Action::Edit(text_editor::Edit::Insert('x')))));
             let document = message_body::Document::from_editor(&state.draft, &state.active_formatting());
-            if is_code { assert_eq!(document.to_html(), "<pre><code>x</code></pre>"); }
+            if is_code {
+                assert_eq!(
+                    document.to_html(),
+                    "<p itemtype=\"http://schema.skype.com/CodeBlockEditor\"><pre class=\"language-plaintext\" spellcheck=\"false\"><code>x</code></pre></p>"
+                );
+            }
             else { assert!(document.to_html().contains("<ul>"), "draft={:?}, formatting={:?}, html={}", state.draft, state.active_formatting(), document.to_html()); }
             drop(update(&mut state, AppMessage::DraftAction(text_editor::Action::Edit(text_editor::Edit::Enter))));
             drop(update(&mut state, AppMessage::DraftAction(text_editor::Action::Edit(text_editor::Edit::Insert('y')))));
             let html = message_body::Document::from_editor(&state.draft, &state.active_formatting()).to_html();
-            if is_code { assert_eq!(html, "<pre><code>x</code>\n<code>y</code></pre>"); }
+            if is_code {
+                assert_eq!(
+                    html,
+                    "<p itemtype=\"http://schema.skype.com/CodeBlockEditor\"><pre class=\"language-plaintext\" spellcheck=\"false\"><code>x<br/>y</code></pre></p>"
+                );
+            }
             else { assert_eq!(html.matches("<li>").count(), 2, "{html}"); }
         }
     }

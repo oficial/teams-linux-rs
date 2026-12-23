@@ -7460,8 +7460,8 @@ mod mate_batch_tests {
         let guard = cache.lock().unwrap();
         assert!(guard.get(&key, 1_000).is_none());
         assert!(
-            guard.recent_miss(&key, 1_000),
-            "a failed lookup is suppressed for a short window"
+            !guard.recent_miss(&key, 1_000),
+            "a transient lookup failure is retried on the next refresh"
         );
     }
 

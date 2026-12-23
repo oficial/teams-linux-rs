@@ -191,7 +191,8 @@ impl Session {
         // line). Ignore tracks on m-lines that can never carry a remote camera,
         // and only convert gallery frames while their slot is mapped to an
         // active participant.
-        let allowed_camera_mids: Vec<String> = remote_camera_slots
+        let allowed_camera_mids: Vec<String> = plan
+            .cameras
             .iter()
             .map(|(mid, _)| mid.clone())
             .collect();

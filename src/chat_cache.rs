@@ -123,6 +123,8 @@ impl CachedDirectory {
                 read_frontier: chat.read_frontier,
                 active_call: None,
                 has_thread_properties: false,
+                has_pinned_items_property: false,
+                pinned_message_ids: Vec::new(),
             })
             .collect()
     }
@@ -281,6 +283,8 @@ mod tests {
             read_frontier: Some("frontier".into()),
             active_call: None,
             has_thread_properties: false,
+            has_pinned_items_property: false,
+            pinned_message_ids: Vec::new(),
         }
     }
 

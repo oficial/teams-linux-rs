@@ -203,6 +203,7 @@ pub(crate) fn play_voice_message(session: TeamsSession, media_url: &str) -> Resu
         let mut response = crate::images::get_with_fresh_retry(
             current.as_str(),
             Some(&authorization),
+            &[],
             AUDIO_TIMEOUT,
             tr("Could not download the voice message."),
         )?;

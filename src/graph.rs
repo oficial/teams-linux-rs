@@ -4786,6 +4786,8 @@ mod tests {
             is_meeting: false,
             active_call: None,
             has_thread_properties: false,
+            has_pinned_items_property: false,
+            pinned_items: Vec::new(),
             muted: None,
             hidden: None,
             unread: None,
