@@ -973,7 +973,14 @@ fn publish_with_transport<T: PresenceTransport>(
     availability: Availability,
 ) -> Result<(), String> {
     let availability_value = availability.service_value()?;
-    let body = json!({ "availability": availability_value });
+    let body = if availability == Availability::Offline {
+        // Teams rejects an Offline forceavailability without the OffWork
+        // activity (or acknowledges it without applying it), so "Appear
+        // offline" immediately falls back to the active endpoint's state.
+        json!({ "availability": availability_value, "activity": "OffWork" })
+    } else {
+        json!({ "availability": availability_value })
+    };
     transport
         .put_empty("/v1/me/forceavailability/", &body)
 }
@@ -1494,6 +1501,34 @@ mod tests {
                 .own_for_display(now + Duration::from_secs(2))
                 .and_then(|presence| presence.status_note),
             None
+        );
+    }
+
+    #[test]
+    fn offline_publish_includes_required_offwork_activity() {
+        use std::sync::Mutex;
+
+        struct RecordingTransport(Mutex<Vec<Value>>);
+        impl PresenceTransport for RecordingTransport {
+            fn post_json(&self, _: &str, _: &Value) -> Result<Value, String> {
+                Ok(Value::Null)
+            }
+            fn put_empty(&self, _: &str, body: &Value) -> Result<(), String> {
+                self.0.lock().unwrap().push(body.clone());
+                Ok(())
+            }
+        }
+
+        let transport = RecordingTransport(Mutex::default());
+        publish_with_transport(&transport, Availability::Offline).unwrap();
+        publish_with_transport(&transport, Availability::Away).unwrap();
+        let bodies = transport.0.into_inner().unwrap();
+        assert_eq!(
+            bodies,
+            vec![
+                json!({ "availability": "Offline", "activity": "OffWork" }),
+                json!({ "availability": "Away" }),
+            ]
         );
     }
 
